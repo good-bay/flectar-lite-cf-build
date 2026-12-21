@@ -1,0 +1,2277 @@
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/cf_tunnel.rs b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/cf_tunnel.rs
+new file mode 100644
+index 0000000..2d414a9
+--- /dev/null
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/cf_tunnel.rs
+@@ -0,0 +1,1225 @@
++//! A Cloudflare Worker tunnel as a proxy: mail connections reach their
++//! server through a WebSocket to the user's own Worker, which opens the
++//! TCP connection to the mail server and relays the bytes.
++//!
++//! The settings hold the tunnel as a manual proxy whose host is the
++//! `wss://domain/tunnel` address and whose keyring password is the tunnel
++//! token; the port and user name are ignored. Only `wss://` is accepted:
++//! the token travels in an `Authorization` header inside TLS whose
++//! certificate is verified for the Worker domain exactly as for mail
++//! servers ([`crate::net::tls`]), and a tunnel that fails is an error,
++//! never a direct connection. The mail protocol's own TLS still runs
++//! end to end through the tunnel, so the Worker relays ciphertext for
++//! TLS ports.
++//!
++//! Connections ask for a plain TCP stream, so each tunnel in use runs an
++//! in-process SOCKS5 bridge on an ephemeral loopback port, keyed by the
++//! tunnel address and token, and mail connections go through it like any
++//! SOCKS5 proxy. The bridge asks for a random user name and password that
++//! only this process knows, so other programs on the machine can't spend
++//! the tunnel. For every SOCKS5 CONNECT it opens the WebSocket
++//! (`GET /tunnel?host=..&port=..`) and pumps binary frames against the
++//! TCP stream. WebSocket framing is written out here (RFC 6455) rather
++//! than pulled in as another dependency.
++
++use super::{Credentials, ProxyError, ProxyServer, USER_AGENT};
++use base64::Engine;
++use std::collections::HashMap;
++use std::io;
++use std::net::{Ipv4Addr, Ipv6Addr};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
++use tokio_rustls::client::TlsStream;
++
++/// The largest WebSocket frame payload taken from the Worker. Mail chunks
++/// are far smaller; the cap only stops a broken peer from making the
++/// bridge buffer without bound.
++const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
++/// The longest upgrade reply head the Worker may send before its blank line.
++const MAX_UPGRADE_REPLY: usize = 16 * 1024;
++/// How long the bridge may take to greet a local client, and to open the
++/// WebSocket to the Worker, before giving up.
++const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
++/// RFC 6455 section 1.3: appended to the client's key for the accept value.
++const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
++
++/// The Worker end of a tunnel, read from the settings' host field.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Endpoint {
++    /// The Worker domain or address, for DNS, TLS and the certificate name.
++    host: String,
++    port: u16,
++    /// The upgrade path, `/tunnel` unless the address names another.
++    path: String,
++    /// The `Host` header value, with brackets and a non-default port.
++    host_header: String,
++}
++
++impl Endpoint {
++    /// What tells one tunnel from another, apart from its token.
++    fn key(&self) -> String {
++        format!("wss://{}{}", self.host_header, self.path)
++    }
++}
++
++fn settings(detail: &str) -> ProxyError {
++    ProxyError::Settings(detail.to_owned())
++}
++
++/// Read a tunnel address. Only encrypted WebSocket is accepted, and the
++/// address itself carries no secret: no user name, password, query or
++/// fragment, so nothing sensitive can end up in an error message or log.
++fn parse_endpoint(text: &str) -> Result<Endpoint, ProxyError> {
++    let url = url::Url::parse(text.trim())
++        .map_err(|_| settings("Enter the tunnel address as wss://domain/tunnel."))?;
++    if url.scheme() != "wss" {
++        return Err(settings(
++            "The tunnel address must start with wss:// (encrypted WebSocket); ws:// is not accepted.",
++        ));
++    }
++    if !url.username().is_empty() || url.password().is_some() {
++        return Err(settings(
++            "The tunnel address must not contain a user name or password; the token goes in the password field.",
++        ));
++    }
++    if url.query().is_some() || url.fragment().is_some() {
++        return Err(settings(
++            "The tunnel address must not contain a query or fragment.",
++        ));
++    }
++    let (host, bracketed) = match url.host() {
++        Some(url::Host::Domain(name)) if !name.is_empty() => (name.to_owned(), false),
++        Some(url::Host::Ipv4(address)) => (address.to_string(), false),
++        Some(url::Host::Ipv6(address)) => (address.to_string(), true),
++        _ => return Err(settings("The tunnel address names no server.")),
++    };
++    let port = url.port().unwrap_or(443);
++    if port == 0 {
++        return Err(settings("The tunnel address names port 0."));
++    }
++    let path = match url.path() {
++        "" | "/" => "/tunnel".to_owned(),
++        path => path.to_owned(),
++    };
++    let mut host_header = if bracketed {
++        format!("[{host}]")
++    } else {
++        host.clone()
++    };
++    if port != 443 {
++        host_header.push_str(&format!(":{port}"));
++    }
++    Ok(Endpoint {
++        host,
++        port,
++        path,
++        host_header,
++    })
++}
++
++/// Whether `text` is a tunnel address that can be used, for Settings.
++pub(super) fn check_url(text: &str) -> Result<(), ProxyError> {
++    parse_endpoint(text).map(|_| ())
++}
++
++/// The tunnel token: the manual proxy's keyring password. It is only ever
++/// sent in the `Authorization` header of the TLS connection to the
++/// Worker, and never logged.
++fn token_of(server: &ProxyServer) -> Result<String, ProxyError> {
++    let token = server
++        .credentials
++        .as_ref()
++        .map(|credentials| credentials.password.as_str())
++        .unwrap_or_default();
++    if token.is_empty() {
++        return Err(server.credentials_needed());
++    }
++    // One header value, as typed: visible ASCII without spaces, so the
++    // token can't break out of its header.
++    if !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
++        return Err(settings(
++            "The tunnel token contains spaces or other characters a header can't carry.",
++        ));
++    }
++    Ok(token.to_owned())
++}
++
++/// Why opening the WebSocket to the Worker failed, kept per target so the
++/// mail connection that asked through the bridge can report the real
++/// reason instead of a bare SOCKS5 reply code.
++#[derive(Clone, Debug)]
++pub(super) enum Failure {
++    CredentialsRejected,
++    Refused(String),
++    Protocol(String),
++    Io(String),
++}
++
++impl Failure {
++    fn socks_reply(&self) -> u8 {
++        match self {
++            // RFC 1928: 2 = connection not allowed by ruleset,
++            // 5 = connection refused, 1 = general failure.
++            Self::CredentialsRejected => 2,
++            Self::Refused(_) => 5,
++            Self::Protocol(_) | Self::Io(_) => 1,
++        }
++    }
++
++    pub(super) fn into_proxy_error(
++        self,
++        server: &ProxyServer,
++        host: &str,
++        port: u16,
++    ) -> ProxyError {
++        match self {
++            Self::CredentialsRejected => ProxyError::CredentialsRejected {
++                proxy: server.label(),
++            },
++            Self::Refused(reason) => ProxyError::Refused {
++                proxy: server.label(),
++                target: format!("{host}:{port}"),
++                reason,
++            },
++            Self::Protocol(detail) => ProxyError::Protocol {
++                proxy: server.label(),
++                detail,
++            },
++            Self::Io(message) => ProxyError::Io {
++                proxy: server.label(),
++                source: io::Error::other(message),
++            },
++        }
++    }
++}
++
++/// The local end of a bridge: where mail connections dial, and the random
++/// sign-in only this process knows.
++#[derive(Clone)]
++pub(super) struct LocalSocks {
++    pub port: u16,
++    pub user: String,
++    pub password: String,
++}
++
++struct Bridge {
++    local: LocalSocks,
++    task: tokio::task::JoinHandle<()>,
++    failures: Arc<Mutex<HashMap<(String, u16), (Instant, Failure)>>>,
++}
++
++/// Bridges in use, by tunnel address and token. A bridge stays up for the
++/// process: an idle loopback listener with a random password, ready for
++/// the next connection through the same tunnel.
++fn registry() -> &'static Mutex<HashMap<(String, String), Bridge>> {
++    static REGISTRY: OnceLock<Mutex<HashMap<(String, String), Bridge>>> = OnceLock::new();
++    REGISTRY.get_or_init(Default::default)
++}
++
++fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++/// Start the bridge for `server`'s tunnel, or reuse the one already
++/// running for the same address and token.
++pub(super) fn ensure_bridge(server: &ProxyServer) -> Result<LocalSocks, ProxyError> {
++    let endpoint = parse_endpoint(&server.host)?;
++    let token = token_of(server)?;
++    let key = (endpoint.key(), token.clone());
++    let mut bridges = locked(registry());
++    if let Some(bridge) = bridges.get(&key)
++        && !bridge.task.is_finished()
++    {
++        return Ok(bridge.local.clone());
++    }
++    // Starting a bridge needs the async runtime the connections run on;
++    // reusing one doesn't. Without a runtime there is no tunnel, and the
++    // caller fails rather than connecting directly.
++    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
++        settings("The CF tunnel can't start outside the app's connection runtime.")
++    })?;
++    let io_error = |source: io::Error| ProxyError::Io {
++        proxy: server.label(),
++        source,
++    };
++    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(io_error)?;
++    let port = listener.local_addr().map_err(io_error)?.port();
++    listener.set_nonblocking(true).map_err(io_error)?;
++    let listener = TcpListener::from_std(listener).map_err(io_error)?;
++    let local = LocalSocks {
++        port,
++        user: format!("cf{:016x}", rand::random::<u64>()),
++        password: format!("{:032x}", rand::random::<u128>()),
++    };
++    let failures = Arc::new(Mutex::new(HashMap::new()));
++    let task = handle.spawn(accept_loop(
++        listener,
++        endpoint,
++        token,
++        local.clone(),
++        Arc::clone(&failures),
++    ));
++    bridges.insert(
++        key,
++        Bridge {
++            local: local.clone(),
++            task,
++            failures,
++        },
++    );
++    Ok(local)
++}
++
++/// The proxy URL for HTTP requests through `server`'s tunnel: the local
++/// bridge as a SOCKS5 proxy that resolves names at the Worker end
++/// (`socks5h`), so HTTP mail protocols take the tunnel too. When the
++/// bridge can't start, the URL names a discard port instead of returning
++/// `None`: a request that can't use the tunnel fails, it never goes
++/// direct.
++pub(super) fn http_proxy_url(server: &ProxyServer) -> Option<url::Url> {
++    match ensure_bridge(server) {
++        Ok(local) => {
++            let mut url = url::Url::parse(&format!("socks5h://127.0.0.1:{}", local.port)).ok()?;
++            url.set_username(&local.user).ok()?;
++            url.set_password(Some(&local.password)).ok()?;
++            Some(url)
++        }
++        Err(error) => {
++            tracing::warn!(%error, "CF tunnel bridge unavailable; HTTP requests fail closed");
++            url::Url::parse("socks5h://127.0.0.1:9").ok()
++        }
++    }
++}
++
++/// The failure the bridge last recorded for `host`:`port` through
++/// `server`'s tunnel, if it is fresh. Taken, so it is reported once.
++pub(super) fn take_failure(server: &ProxyServer, host: &str, port: u16) -> Option<Failure> {
++    let endpoint = parse_endpoint(&server.host).ok()?;
++    let token = token_of(server).ok()?;
++    let bridges = locked(registry());
++    let bridge = bridges.get(&(endpoint.key(), token))?;
++    let mut failures = locked(&bridge.failures);
++    let (at, failure) = failures.remove(&(host.to_owned(), port))?;
++    (at.elapsed() < Duration::from_secs(60)).then_some(failure)
++}
++
++async fn accept_loop(
++    listener: TcpListener,
++    endpoint: Endpoint,
++    token: String,
++    local: LocalSocks,
++    failures: Arc<Mutex<HashMap<(String, u16), (Instant, Failure)>>>,
++) {
++    loop {
++        match listener.accept().await {
++            Ok((stream, _)) => {
++                stream.set_nodelay(true).ok();
++                tokio::spawn(handle(
++                    stream,
++                    endpoint.clone(),
++                    token.clone(),
++                    local.clone(),
++                    Arc::clone(&failures),
++                ));
++            }
++            // A transient accept failure (too many open files, say) must
++            // not spin; the next connection retries.
++            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
++        }
++    }
++}
++
++/// One local SOCKS5 connection: sign in, name the target, open the
++/// WebSocket, then pump until either side closes.
++async fn handle(
++    mut client: TcpStream,
++    endpoint: Endpoint,
++    token: String,
++    local: LocalSocks,
++    failures: Arc<Mutex<HashMap<(String, u16), (Instant, Failure)>>>,
++) {
++    let greeted = tokio::time::timeout(SETUP_TIMEOUT, socks_target(&mut client, &local)).await;
++    let (host, port) = match greeted {
++        Ok(Some(target)) => target,
++        // The reply, if any, already went out in `socks_target`.
++        _ => return,
++    };
++    let opened = tokio::time::timeout(SETUP_TIMEOUT, dial(&endpoint, &token, &host, port)).await;
++    let websocket = match opened {
++        Ok(Ok(websocket)) => websocket,
++        Ok(Err(failure)) => {
++            let reply = failure.socks_reply();
++            locked(&failures).insert((host, port), (Instant::now(), failure));
++            let _ = client
++                .write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0])
++                .await;
++            return;
++        }
++        Err(_) => {
++            let failure = Failure::Protocol("the tunnel did not answer in time".into());
++            locked(&failures).insert((host, port), (Instant::now(), failure));
++            // RFC 1928 reply 6: TTL expired, the closest to a timeout.
++            let _ = client.write_all(&[5, 6, 0, 1, 0, 0, 0, 0, 0, 0]).await;
++            return;
++        }
++    };
++    // Success is only answered once the tunnel is open, so a failure
++    // above reaches the mail connection as a proxy error, and whatever
++    // the mail server says first arrives after this reply.
++    let bound = [
++        5,
++        0,
++        0,
++        1,
++        127,
++        0,
++        0,
++        1,
++        (local.port >> 8) as u8,
++        local.port as u8,
++    ];
++    if client.write_all(&bound).await.is_err() {
++        return;
++    }
++    pump(client, websocket).await;
++}
++
++/// The SOCKS5 greeting, sign-in and CONNECT request of a local client,
++/// answered as they go. `None` when the client was turned away.
++async fn socks_target(client: &mut TcpStream, local: &LocalSocks) -> Option<(String, u16)> {
++    let mut head = [0; 2];
++    client.read_exact(&mut head).await.ok()?;
++    let mut greeting = vec![head[0], head[1]];
++    greeting.resize(2 + usize::from(head[1]), 0);
++    client.read_exact(&mut greeting[2..]).await.ok()?;
++    if parse_greeting(&greeting).is_err() {
++        let _ = client.write_all(&[5, 0xff]).await;
++        return None;
++    }
++    client.write_all(&[5, 2]).await.ok()?;
++
++    // RFC 1929: VER ULEN USER PLEN PASS.
++    let mut auth_head = [0; 2];
++    client.read_exact(&mut auth_head).await.ok()?;
++    let mut auth = vec![auth_head[0], auth_head[1]];
++    auth.resize(2 + usize::from(auth_head[1]) + 1, 0);
++    client.read_exact(&mut auth[2..]).await.ok()?;
++    let password_len = usize::from(*auth.last()?);
++    let start = auth.len();
++    auth.resize(start + password_len, 0);
++    client.read_exact(&mut auth[start..]).await.ok()?;
++    if !parse_auth(&auth, &local.user, &local.password) {
++        let _ = client.write_all(&[1, 1]).await;
++        return None;
++    }
++    client.write_all(&[1, 0]).await.ok()?;
++
++    // CONNECT request: VER CMD RSV ATYP DST.ADDR DST.PORT.
++    let mut request_head = [0; 4];
++    client.read_exact(&mut request_head).await.ok()?;
++    let mut request = request_head.to_vec();
++    let rest = match request_head[3] {
++        1 => 4 + 2,
++        4 => 16 + 2,
++        3 => {
++            let mut length = [0; 1];
++            client.read_exact(&mut length).await.ok()?;
++            request.push(length[0]);
++            usize::from(length[0]) + 2
++        }
++        _ => {
++            let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
++            return None;
++        }
++    };
++    let start = request.len();
++    request.resize(start + rest, 0);
++    client.read_exact(&mut request[start..]).await.ok()?;
++    match parse_socks_request(&request) {
++        Ok(target) => Some(target),
++        Err(reply) => {
++            let _ = client
++                .write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0])
++                .await;
++            None
++        }
++    }
++}
++
++/// A SOCKS5 greeting offering user name and password sign-in (method 2),
++/// the only method the bridge accepts.
++fn parse_greeting(bytes: &[u8]) -> Result<(), ()> {
++    if bytes.len() < 2 || bytes[0] != 5 || bytes.len() != 2 + usize::from(bytes[1]) {
++        return Err(());
++    }
++    bytes[2..].contains(&2).then_some(()).ok_or(())
++}
++
++/// An RFC 1929 sign-in naming the bridge's own user name and password.
++fn parse_auth(bytes: &[u8], user: &str, password: &str) -> bool {
++    if bytes.len() < 2 || bytes[0] != 1 {
++        return false;
++    }
++    let user_len = usize::from(bytes[1]);
++    let Some(rest) = bytes.get(2 + user_len..) else {
++        return false;
++    };
++    let Some((&password_len, given_password)) = rest.split_first() else {
++        return false;
++    };
++    if given_password.len() != usize::from(password_len) {
++        return false;
++    }
++    // Both halves are compared whole, without an early exit on the first
++    // differing byte.
++    let given_user = &bytes[2..2 + user_len];
++    same_bytes(given_user, user.as_bytes()) && same_bytes(given_password, password.as_bytes())
++}
++
++fn same_bytes(given: &[u8], expected: &[u8]) -> bool {
++    let mut difference = given.len() ^ expected.len();
++    for index in 0..given.len().max(expected.len()) {
++        let a = given.get(index).copied().unwrap_or(0);
++        let b = expected.get(index).copied().unwrap_or(0);
++        difference |= usize::from(a ^ b);
++    }
++    difference == 0
++}
++
++/// A SOCKS5 CONNECT request, as the target host and port. The error is
++/// the RFC 1928 reply code to answer with.
++fn parse_socks_request(bytes: &[u8]) -> Result<(String, u16), u8> {
++    if bytes.len() < 4 || bytes[0] != 5 {
++        return Err(1);
++    }
++    if bytes[1] != 1 {
++        // Only CONNECT: reply 7, command not supported.
++        return Err(7);
++    }
++    let (host, rest) = match bytes[3] {
++        1 => {
++            let address = bytes.get(4..8).ok_or(1)?;
++            (
++                Ipv4Addr::new(address[0], address[1], address[2], address[3]).to_string(),
++                &bytes[8..],
++            )
++        }
++        4 => {
++            let address: [u8; 16] = bytes.get(4..20).ok_or(1)?.try_into().map_err(|_| 1)?;
++            (Ipv6Addr::from(address).to_string(), &bytes[20..])
++        }
++        3 => {
++            let length = usize::from(*bytes.get(4).ok_or(1)?);
++            let name = bytes.get(5..5 + length).ok_or(1)?;
++            let name = std::str::from_utf8(name).map_err(|_| 1)?;
++            // A name the Worker can be asked for: no spaces or controls
++            // that would break the upgrade request's query.
++            if name.is_empty()
++                || !name
++                    .bytes()
++                    .all(|byte| byte.is_ascii_graphic() && byte != b'/' && byte != b'?')
++            {
++                return Err(1);
++            }
++            (name.to_owned(), &bytes[5 + length..])
++        }
++        _ => return Err(8),
++    };
++    if rest.len() != 2 {
++        return Err(1);
++    }
++    Ok((host, u16::from_be_bytes([rest[0], rest[1]])))
++}
++
++/// Open the WebSocket to the Worker for `host`:`port`: TCP, TLS verified
++/// for the Worker domain, then the upgrade request with the token.
++async fn dial(
++    endpoint: &Endpoint,
++    token: &str,
++    host: &str,
++    port: u16,
++) -> Result<TlsStream<TcpStream>, Failure> {
++    let tcp = crate::net::connect_tcp(&endpoint.host, endpoint.port)
++        .await
++        .map_err(|error| Failure::Io(format!("could not connect to the tunnel: {error}")))?;
++    // The system verifier (platform trust, bundled roots as fallback),
++    // as for mail servers; no imported-certificate or insecure variant.
++    let connector = crate::net::tls::connector("")
++        .map_err(|error| Failure::Protocol(format!("TLS setup failed: {error}")))?;
++    let mut tls = crate::net::tls::handshake(&connector, tcp, &endpoint.host)
++        .await
++        .map_err(|error| Failure::Io(format!("TLS to the tunnel failed: {error}")))?;
++    let key = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 16]>());
++    let mut request = upgrade_request(endpoint, token, host, port, &key).into_bytes();
++    let written = tls.write_all(&request).await;
++    // The request holds the token: don't leave it in freed memory.
++    request.fill(0);
++    written.map_err(|error| Failure::Io(format!("sending the tunnel request failed: {error}")))?;
++    tls.flush()
++        .await
++        .map_err(|error| Failure::Io(format!("sending the tunnel request failed: {error}")))?;
++    let head = read_reply_head(&mut tls).await?;
++    parse_upgrade_response(&head, &accept_key(&key))?;
++    Ok(tls)
++}
++
++/// The upgrade request. The target rides in the query; the token only in
++/// the `Authorization` header, inside TLS.
++fn upgrade_request(endpoint: &Endpoint, token: &str, host: &str, port: u16, key: &str) -> String {
++    format!(
++        "GET {}?host={}&port={} HTTP/1.1\r\n\
++         Host: {}\r\n\
++         Upgrade: websocket\r\n\
++         Connection: Upgrade\r\n\
++         Sec-WebSocket-Key: {}\r\n\
++         Sec-WebSocket-Version: 13\r\n\
++         Authorization: Bearer {}\r\n\
++         User-Agent: {}\r\n\
++         \r\n",
++        endpoint.path,
++        percent_encode(host),
++        port,
++        endpoint.host_header,
++        key,
++        token,
++        USER_AGENT
++    )
++}
++
++/// Percent-encode everything but the unreserved characters, for the
++/// upgrade request's query.
++fn percent_encode(text: &str) -> String {
++    let mut encoded = String::with_capacity(text.len());
++    for byte in text.bytes() {
++        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
++            encoded.push(byte as char);
++        } else {
++            encoded.push_str(&format!("%{byte:02X}"));
++        }
++    }
++    encoded
++}
++
++/// Read the upgrade reply up to and including its blank line, one byte at
++/// a time, so no WebSocket frame bytes are taken with it.
++async fn read_reply_head<S>(stream: &mut S) -> Result<String, Failure>
++where
++    S: AsyncRead + Unpin,
++{
++    let mut head = Vec::with_capacity(256);
++    let mut byte = [0; 1];
++    loop {
++        match stream.read(&mut byte).await {
++            Ok(0) => {
++                return Err(Failure::Protocol(
++                    "the tunnel closed the connection before answering".into(),
++                ));
++            }
++            Ok(_) => head.push(byte[0]),
++            Err(error) => {
++                return Err(Failure::Io(format!(
++                    "reading the tunnel reply failed: {error}"
++                )));
++            }
++        }
++        if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
++            return Ok(String::from_utf8_lossy(&head).into_owned());
++        }
++        if head.len() >= MAX_UPGRADE_REPLY {
++            return Err(Failure::Protocol("the tunnel reply is too long".into()));
++        }
++    }
++}
++
++/// Check the Worker's answer: 101 with the WebSocket headers, and the
++/// accept value for the key that was sent.
++fn parse_upgrade_response(head: &str, expected_accept: &str) -> Result<(), Failure> {
++    let mut lines = head.lines();
++    let status_line = lines.next().unwrap_or_default().trim_end();
++    let mut parts = status_line.splitn(3, ' ');
++    let version = parts.next().unwrap_or_default();
++    let code: u16 = parts
++        .next()
++        .filter(|code| code.len() == 3)
++        .and_then(|code| code.parse().ok())
++        .filter(|_| version.starts_with("HTTP/1."))
++        .ok_or_else(|| {
++            Failure::Protocol("the tunnel reply isn't an HTTP status line".into())
++        })?;
++    if code == 401 || code == 403 {
++        return Err(Failure::CredentialsRejected);
++    }
++    if code != 101 {
++        // The status line only, bounded: it is the Worker's words, and
++        // nothing of ours (least of all the token) is in it.
++        let shown: String = status_line.chars().take(120).collect();
++        return Err(Failure::Refused(format!("the tunnel answered {shown}")));
++    }
++    let mut upgrade = false;
++    let mut connection = false;
++    let mut accept = false;
++    for line in lines {
++        let Some((name, value)) = line.split_once(':') else {
++            continue;
++        };
++        let value = value.trim();
++        match name.trim().to_ascii_lowercase().as_str() {
++            "upgrade" => upgrade = value.eq_ignore_ascii_case("websocket"),
++            "connection" => {
++                connection = value
++                    .split(',')
++                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
++            }
++            "sec-websocket-accept" => accept = value == expected_accept,
++            _ => {}
++        }
++    }
++    if upgrade && connection && accept {
++        Ok(())
++    } else {
++        Err(Failure::Protocol(
++            "the tunnel reply doesn't complete the WebSocket upgrade".into(),
++        ))
++    }
++}
++
++/// The `Sec-WebSocket-Accept` value for a client key (RFC 6455 1.3).
++fn accept_key(key: &str) -> String {
++    let mut material = key.to_owned();
++    material.push_str(WS_GUID);
++    base64::engine::general_purpose::STANDARD.encode(sha1(material.as_bytes()))
++}
++
++/// SHA-1, for the accept value only; nothing else here hashes. Written
++/// out because no SHA-1 crate is among the dependencies.
++fn sha1(message: &[u8]) -> [u8; 20] {
++    let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
++    let bit_len = (message.len() as u64).wrapping_mul(8);
++    let mut padded = message.to_vec();
++    padded.push(0x80);
++    while padded.len() % 64 != 56 {
++        padded.push(0);
++    }
++    padded.extend_from_slice(&bit_len.to_be_bytes());
++    for block in padded.chunks_exact(64) {
++        let mut words = [0u32; 80];
++        for (index, word) in words.iter_mut().take(16).enumerate() {
++            *word = u32::from_be_bytes([
++                block[index * 4],
++                block[index * 4 + 1],
++                block[index * 4 + 2],
++                block[index * 4 + 3],
++            ]);
++        }
++        for index in 16..80 {
++            words[index] =
++                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
++                    .rotate_left(1);
++        }
++        let (mut a, mut b, mut c, mut d, mut e) =
++            (state[0], state[1], state[2], state[3], state[4]);
++        for (index, word) in words.iter().enumerate() {
++            let (f, k) = match index {
++                0..=19 => ((b & c) | (!b & d), 0x5a827999),
++                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
++                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
++                _ => (b ^ c ^ d, 0xca62c1d6),
++            };
++            let next = a
++                .rotate_left(5)
++                .wrapping_add(f)
++                .wrapping_add(e)
++                .wrapping_add(k)
++                .wrapping_add(*word);
++            e = d;
++            d = c;
++            c = b.rotate_left(30);
++            b = a;
++            a = next;
++        }
++        for (slot, value) in state.iter_mut().zip([a, b, c, d, e]) {
++            *slot = slot.wrapping_add(value);
++        }
++    }
++    let mut digest = [0; 20];
++    for (index, word) in state.iter().enumerate() {
++        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
++    }
++    digest
++}
++
++/// One WebSocket frame from the Worker.
++#[derive(Debug, PartialEq, Eq)]
++struct Frame {
++    fin: bool,
++    opcode: u8,
++    payload: Vec<u8>,
++}
++
++/// A client frame (always masked, RFC 6455 section 5.3), finished in one
++/// piece. Opcodes: 2 binary, 8 close, 10 pong.
++fn encode_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
++    let mut frame = Vec::with_capacity(payload.len() + 14);
++    frame.push(0x80 | opcode);
++    if payload.len() < 126 {
++        frame.push(0x80 | payload.len() as u8);
++    } else if payload.len() <= usize::from(u16::MAX) {
++        frame.push(0x80 | 126);
++        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
++    } else {
++        frame.push(0x80 | 127);
++        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
++    }
++    frame.extend_from_slice(&mask);
++    frame.extend(
++        payload
++            .iter()
++            .enumerate()
++            .map(|(index, byte)| byte ^ mask[index % 4]),
++    );
++    frame
++}
++
++/// The first whole frame in `bytes` and how many bytes it took, or `None`
++/// when more bytes are needed. Server frames are never masked; one that
++/// is, or that breaks the framing rules, is an error.
++fn decode_frame(bytes: &[u8]) -> Result<Option<(Frame, usize)>, String> {
++    if bytes.len() < 2 {
++        return Ok(None);
++    }
++    let fin = bytes[0] & 0x80 != 0;
++    if bytes[0] & 0x70 != 0 {
++        return Err("the tunnel sent a frame with reserved bits set".into());
++    }
++    let opcode = bytes[0] & 0x0f;
++    if !matches!(opcode, 0 | 1 | 2 | 8 | 9 | 10) {
++        return Err(format!("the tunnel sent a frame with opcode {opcode}"));
++    }
++    if bytes[1] & 0x80 != 0 {
++        return Err("the tunnel sent a masked frame, as only clients may".into());
++    }
++    let (payload_len, header_len) = match bytes[1] & 0x7f {
++        126 => {
++            let Some(length) = bytes.get(2..4) else {
++                return Ok(None);
++            };
++            (usize::from(u16::from_be_bytes([length[0], length[1]])), 4)
++        }
++        127 => {
++            let Some(length) = bytes.get(2..10) else {
++                return Ok(None);
++            };
++            let length = u64::from_be_bytes(length.try_into().expect("eight bytes"));
++            if length & (1 << 63) != 0 {
++                return Err("the tunnel sent a frame with an impossible length".into());
++            }
++            (
++                usize::try_from(length)
++                    .map_err(|_| "the tunnel sent a frame that is too large".to_owned())?,
++                10,
++            )
++        }
++        length => (usize::from(length), 2),
++    };
++    if opcode >= 8 && (!fin || payload_len > 125) {
++        return Err("the tunnel sent a broken control frame".into());
++    }
++    if payload_len > MAX_FRAME_PAYLOAD {
++        return Err("the tunnel sent a frame that is too large".into());
++    }
++    let Some(payload) = bytes.get(header_len..header_len + payload_len) else {
++        return Ok(None);
++    };
++    Ok(Some((
++        Frame {
++            fin,
++            opcode,
++            payload: payload.to_vec(),
++        },
++        header_len + payload_len,
++    )))
++}
++
++/// Frames read from the Worker, buffering whatever a read brings past a
++/// frame's end.
++struct FrameReader<R> {
++    reader: R,
++    buffer: Vec<u8>,
++}
++
++impl<R: AsyncRead + Unpin> FrameReader<R> {
++    fn new(reader: R) -> Self {
++        Self {
++            reader,
++            buffer: Vec::new(),
++        }
++    }
++
++    /// The next frame, or `None` when the Worker closed the connection.
++    async fn next_frame(&mut self) -> io::Result<Option<Frame>> {
++        loop {
++            match decode_frame(&self.buffer) {
++                Ok(Some((frame, used))) => {
++                    self.buffer.drain(..used);
++                    return Ok(Some(frame));
++                }
++                Ok(None) => {}
++                Err(detail) => return Err(io::Error::new(io::ErrorKind::InvalidData, detail)),
++            }
++            if self.buffer.len() > MAX_FRAME_PAYLOAD + 14 {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    "the tunnel sent a frame that is too large",
++                ));
++            }
++            let mut chunk = [0; 16 * 1024];
++            let read = self.reader.read(&mut chunk).await?;
++            if read == 0 {
++                return Ok(None);
++            }
++            self.buffer.extend_from_slice(&chunk[..read]);
++        }
++    }
++}
++
++/// Pump bytes between the local client and the WebSocket until either
++/// side closes: TCP bytes as binary frames one way, frame payloads
++/// (fragmented messages forwarded piece by piece, as the byte stream
++/// they are) the other, with ping answered by pong and close echoed.
++async fn pump(client: TcpStream, websocket: TlsStream<TcpStream>) {
++    let (mut tcp_read, mut tcp_write) = client.into_split();
++    let (ws_read, mut ws_write) = tokio::io::split(websocket);
++    // Pong and close frames the reading side owes the Worker, sent by the
++    // writing side so frames never interleave on the wire.
++    let (control, mut control_frames) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
++
++    let mut upstream = tokio::spawn(async move {
++        let mut buffer = vec![0; 16 * 1024];
++        loop {
++            tokio::select! {
++                frame = control_frames.recv() => {
++                    match frame {
++                        Some(frame) => {
++                            if ws_write.write_all(&frame).await.is_err() {
++                                break;
++                            }
++                            let _ = ws_write.flush().await;
++                        }
++                        None => break,
++                    }
++                }
++                read = tcp_read.read(&mut buffer) => {
++                    match read {
++                        Ok(0) => {
++                            let close = encode_frame(8, &[], rand::random());
++                            let _ = ws_write.write_all(&close).await;
++                            let _ = ws_write.flush().await;
++                            break;
++                        }
++                        Ok(read) => {
++                            let frame = encode_frame(2, &buffer[..read], rand::random());
++                            if ws_write.write_all(&frame).await.is_err() {
++                                break;
++                            }
++                            let _ = ws_write.flush().await;
++                        }
++                        Err(_) => break,
++                    }
++                }
++            }
++        }
++        let _ = ws_write.shutdown().await;
++    });
++
++    let mut downstream = tokio::spawn(async move {
++        let mut reader = FrameReader::new(ws_read);
++        let mut fragmented = false;
++        while let Ok(Some(frame)) = reader.next_frame().await {
++            match frame.opcode {
++                1 | 2 => {
++                    if fragmented || tcp_write.write_all(&frame.payload).await.is_err() {
++                        break;
++                    }
++                    fragmented = !frame.fin;
++                }
++                0 => {
++                    if !fragmented || tcp_write.write_all(&frame.payload).await.is_err() {
++                        break;
++                    }
++                    fragmented = !frame.fin;
++                }
++                9 => {
++                    let pong = encode_frame(10, &frame.payload, rand::random());
++                    if control.send(pong).await.is_err() {
++                        break;
++                    }
++                }
++                10 => {}
++                8 => {
++                    // Echo the close, with its status code if it had one.
++                    let code = &frame.payload[..frame.payload.len().min(2)];
++                    let _ = control.send(encode_frame(8, code, rand::random())).await;
++                    break;
++                }
++                _ => break,
++            }
++        }
++        let _ = tcp_write.shutdown().await;
++    });
++
++    // Whichever side ends first, the other gets a grace period to finish
++    // the close handshake before it is stopped.
++    let upstream_ended_first = tokio::select! {
++        _ = &mut upstream => true,
++        _ = &mut downstream => false,
++    };
++    if upstream_ended_first {
++        let _ = tokio::time::timeout(Duration::from_secs(5), &mut downstream).await;
++        downstream.abort();
++    } else {
++        let _ = tokio::time::timeout(Duration::from_secs(5), &mut upstream).await;
++        upstream.abort();
++    }
++}
++
++/// The credentials a mail connection signs in to the bridge with.
++pub(super) fn bridge_credentials(local: &LocalSocks) -> Credentials {
++    Credentials {
++        user: local.user.clone(),
++        password: local.password.clone(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn server(host: &str, token: Option<&str>) -> ProxyServer {
++        ProxyServer {
++            kind: super::super::ProxyKind::CfTunnel,
++            host: host.into(),
++            port: 0,
++            credentials: token.map(|token| Credentials {
++                user: String::new(),
++                password: token.into(),
++            }),
++        }
++    }
++
++    #[test]
++    fn only_wss_tunnel_addresses_are_accepted() {
++        let endpoint = parse_endpoint("wss://tunnel.example.com/tunnel").unwrap();
++        assert_eq!(endpoint.host, "tunnel.example.com");
++        assert_eq!(endpoint.port, 443);
++        assert_eq!(endpoint.path, "/tunnel");
++        assert_eq!(endpoint.host_header, "tunnel.example.com");
++
++        // No path means /tunnel; an explicit port and path are kept.
++        let endpoint = parse_endpoint("wss://tunnel.example.com:8443").unwrap();
++        assert_eq!(endpoint.path, "/tunnel");
++        assert_eq!(endpoint.port, 8443);
++        assert_eq!(endpoint.host_header, "tunnel.example.com:8443");
++        assert_eq!(
++            parse_endpoint("wss://tunnel.example.com/mail").unwrap().path,
++            "/mail"
++        );
++
++        for refused in [
++            "ws://tunnel.example.com/tunnel",
++            "https://tunnel.example.com/tunnel",
++            "tunnel.example.com",
++            "wss://user:pass@tunnel.example.com/tunnel",
++            "wss://tunnel.example.com/tunnel?token=abc",
++            "wss://tunnel.example.com/tunnel#frag",
++            "wss:///tunnel",
++            "",
++        ] {
++            assert!(parse_endpoint(refused).is_err(), "{refused}");
++        }
++    }
++
++    #[test]
++    fn the_token_is_required_and_header_safe() {
++        assert_eq!(token_of(&server("wss://t.example/tunnel", Some("abc123"))).unwrap(), "abc123");
++        assert!(matches!(
++            token_of(&server("wss://t.example/tunnel", None)),
++            Err(ProxyError::CredentialsNeeded { .. })
++        ));
++        assert!(token_of(&server("wss://t.example/tunnel", Some(""))).is_err());
++        assert!(token_of(&server("wss://t.example/tunnel", Some("a b"))).is_err());
++        assert!(token_of(&server("wss://t.example/tunnel", Some("a\r\nX: y"))).is_err());
++    }
++
++    #[test]
++    fn upgrade_request_carries_the_token_only_in_its_header() {
++        let endpoint = parse_endpoint("wss://tunnel.example.com/tunnel").unwrap();
++        let request = upgrade_request(&endpoint, "tok123", "imap.example.com", 993, "key==");
++        let (line, headers) = request.split_once("\r\n").unwrap();
++        assert_eq!(line, "GET /tunnel?host=imap.example.com&port=993 HTTP/1.1");
++        assert!(!line.contains("tok123"));
++        assert!(headers.contains("Authorization: Bearer tok123\r\n"));
++        assert!(headers.contains("Upgrade: websocket\r\n"));
++        assert!(headers.contains("Sec-WebSocket-Key: key==\r\n"));
++        // An IPv6 target is percent-encoded in the query.
++        let request = upgrade_request(&endpoint, "tok123", "2001:db8::7", 993, "key==");
++        assert!(request.starts_with("GET /tunnel?host=2001%3Adb8%3A%3A7&port=993 "));
++    }
++
++    #[test]
++    fn upgrade_response_is_checked() {
++        // RFC 6455 section 1.3's example key and accept value.
++        let accept = accept_key("dGhlIHNhbXBsZSBub25jZQ==");
++        assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
++        let head = format!(
++            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
++        );
++        assert!(parse_upgrade_response(&head, &accept).is_ok());
++        assert!(matches!(
++            parse_upgrade_response("HTTP/1.1 401 Unauthorized\r\n\r\n", &accept),
++            Err(Failure::CredentialsRejected)
++        ));
++        assert!(matches!(
++            parse_upgrade_response("HTTP/1.1 502 Bad Gateway\r\n\r\n", &accept),
++            Err(Failure::Refused(_))
++        ));
++        let wrong_accept = head.replace(&accept, "AAAAAAAAAAAAAAAAAAAAAAAAAAA=");
++        assert!(matches!(
++            parse_upgrade_response(&wrong_accept, &accept),
++            Err(Failure::Protocol(_))
++        ));
++        assert!(parse_upgrade_response("nonsense\r\n\r\n", &accept).is_err());
++    }
++
++    #[test]
++    fn sha1_matches_known_digests() {
++        let hex = |digest: [u8; 20]| {
++            digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
++        };
++        assert_eq!(hex(sha1(b"")), "da39a3ee5e6b4b0d3255bfef9560187afd80709");
++        assert_eq!(
++            hex(sha1(b"abc")),
++            "a9993e364706816aba3e25717850c26c9cd0d89d"
++        );
++        assert_eq!(
++            hex(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
++            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
++        );
++    }
++
++    #[test]
++    fn client_frames_are_masked_at_every_length() {
++        let mask = [0x37, 0xfa, 0x21, 0x3d];
++        // RFC 6455 section 5.7's masked "Hello".
++        assert_eq!(
++            encode_frame(1, b"Hello", mask),
++            [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
++        );
++        let frame = encode_frame(2, &[7; 200], mask);
++        assert_eq!(frame[..4], [0x82, 0x80 | 126, 0, 200]);
++        assert_eq!(frame.len(), 4 + 4 + 200);
++        let frame = encode_frame(2, &vec![7; 70_000], mask);
++        assert_eq!(frame[..2], [0x82, 0x80 | 127]);
++        assert_eq!(frame[2..10], 70_000u64.to_be_bytes());
++        assert_eq!(frame.len(), 10 + 4 + 70_000);
++    }
++
++    #[test]
++    fn server_frames_decode_at_every_length() {
++        let (frame, used) = decode_frame(&[0x82, 0x05, b'H', b'e', b'l', b'l', b'o', 0x82])
++            .unwrap()
++            .unwrap();
++        assert_eq!(
++            frame,
++            Frame { fin: true, opcode: 2, payload: b"Hello".to_vec() }
++        );
++        assert_eq!(used, 7);
++
++        let mut wire = vec![0x82, 126, 0, 200];
++        wire.extend_from_slice(&[9; 200]);
++        let (frame, used) = decode_frame(&wire).unwrap().unwrap();
++        assert_eq!(frame.payload, [9; 200]);
++        assert_eq!(used, wire.len());
++
++        let mut wire = vec![0x82, 127];
++        wire.extend_from_slice(&70_000u64.to_be_bytes());
++        wire.extend_from_slice(&vec![9; 70_000]);
++        let (frame, used) = decode_frame(&wire).unwrap().unwrap();
++        assert_eq!(frame.payload.len(), 70_000);
++        assert_eq!(used, wire.len());
++
++        // A fragmented message and a ping between its pieces.
++        let (frame, _) = decode_frame(&[0x02, 0x03, b'a', b'b', b'c']).unwrap().unwrap();
++        assert!(!frame.fin && frame.opcode == 2);
++        let (frame, _) = decode_frame(&[0x89, 0x02, b'h', b'i']).unwrap().unwrap();
++        assert_eq!(frame.opcode, 9);
++        let (frame, _) = decode_frame(&[0x80, 0x03, b'd', b'e', b'f']).unwrap().unwrap();
++        assert!(frame.fin && frame.opcode == 0);
++
++        // Incomplete input waits for more.
++        assert_eq!(decode_frame(&[0x82]).unwrap(), None);
++        assert_eq!(decode_frame(&[0x82, 126, 0]).unwrap(), None);
++        assert_eq!(decode_frame(&[0x82, 0x05, b'H']).unwrap(), None);
++    }
++
++    #[test]
++    fn broken_server_frames_are_refused() {
++        // Masked, as only a client may send.
++        assert!(decode_frame(&[0x82, 0x85, 1, 2, 3, 4, 0]).is_err());
++        // Reserved bits, unknown opcode, fragmented control frame.
++        assert!(decode_frame(&[0xc2, 0x00]).is_err());
++        assert!(decode_frame(&[0x83, 0x00]).is_err());
++        assert!(decode_frame(&[0x09, 0x00]).is_err());
++        // A control frame over 125 bytes, and an impossible length.
++        assert!(decode_frame(&[0x89, 126, 0, 126]).is_err());
++        assert!(decode_frame(&[0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0]).is_err());
++    }
++
++    #[test]
++    fn socks5_greeting_and_sign_in() {
++        assert!(parse_greeting(&[5, 2, 0, 2]).is_ok());
++        assert!(parse_greeting(&[5, 1, 0]).is_err());
++        assert!(parse_greeting(&[4, 1, 2]).is_err());
++        assert!(parse_greeting(&[5, 2, 2]).is_err());
++
++        let mut auth = vec![1, 4];
++        auth.extend_from_slice(b"user");
++        auth.push(4);
++        auth.extend_from_slice(b"pass");
++        assert!(parse_auth(&auth, "user", "pass"));
++        assert!(!parse_auth(&auth, "user", "wrong"));
++        assert!(!parse_auth(&auth, "other", "pass"));
++        assert!(!parse_auth(&auth[..auth.len() - 1], "user", "pass"));
++    }
++
++    #[test]
++    fn socks5_connect_requests() {
++        let mut request = vec![5, 1, 0, 3, 16];
++        request.extend_from_slice(b"imap.example.com");
++        request.extend_from_slice(&993u16.to_be_bytes());
++        assert_eq!(
++            parse_socks_request(&request).unwrap(),
++            ("imap.example.com".to_owned(), 993)
++        );
++
++        let request = [5, 1, 0, 1, 192, 0, 2, 7, 0x03, 0xe1];
++        assert_eq!(
++            parse_socks_request(&request).unwrap(),
++            ("192.0.2.7".to_owned(), 993)
++        );
++
++        let mut request = vec![5, 1, 0, 4];
++        request.extend_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7).octets());
++        request.extend_from_slice(&993u16.to_be_bytes());
++        assert_eq!(
++            parse_socks_request(&request).unwrap(),
++            ("2001:db8::7".to_owned(), 993)
++        );
++
++        // UDP ASSOCIATE and unknown address types get their reply codes.
++        assert_eq!(parse_socks_request(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]), Err(7));
++        assert_eq!(parse_socks_request(&[5, 1, 0, 9, 0, 0]), Err(8));
++        assert_eq!(parse_socks_request(&[5, 1, 0, 3, 0, 0, 80]), Err(1));
++    }
++}
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/config.rs b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/config.rs
+index 1133119..fab8057 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/config.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/config.rs
+@@ -5,7 +5,7 @@
+ //! when they load or change; see `Core::apply_proxy_settings`.
+ 
+ use super::system::{self, SystemProxies};
+-use super::{Bypass, Credentials, ManualProxy, ProxyServer, Route};
++use super::{Bypass, Credentials, ManualProxy, ProxyKind, ProxyServer, Route};
+ use std::collections::HashMap;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, RwLock};
+@@ -38,10 +38,21 @@ impl Manual {
+     /// `proxy` with the password from the keyring.
+     pub fn new(proxy: &ManualProxy, password: Option<String>) -> Self {
+         let user = proxy.user.trim();
+-        let credentials = (!user.is_empty()).then(|| Credentials {
+-            user: user.to_owned(),
+-            password: password.unwrap_or_default(),
+-        });
++        // A CF tunnel's password is its token and its user name is
++        // ignored, so the token is kept even with no user name.
++        let credentials = if proxy.kind == ProxyKind::CfTunnel {
++            password
++                .filter(|token| !token.is_empty())
++                .map(|token| Credentials {
++                    user: String::new(),
++                    password: token,
++                })
++        } else {
++            (!user.is_empty()).then(|| Credentials {
++                user: user.to_owned(),
++                password: password.unwrap_or_default(),
++            })
++        };
+         Self {
+             server: ProxyServer {
+                 kind: proxy.kind,
+@@ -219,6 +230,11 @@ impl Config {
+         let host = url.host_str()?;
+         match self.choice(owner, host) {
+             Choice::Route(Route::Direct) => None,
++            // A CF tunnel's HTTP requests go through its local bridge,
++            // or fail when it can't start: never direct.
++            Choice::Route(Route::Proxy(server)) if server.kind == ProxyKind::CfTunnel => {
++                super::cf_tunnel::http_proxy_url(&server)
++            }
+             Choice::Route(Route::Proxy(server)) => server.url(),
+             Choice::System => system::http_proxy(system_source().as_deref(), url),
+         }
+@@ -451,4 +467,71 @@ mod tests {
+             "http://ana%40example.com:p%3Aw%2Fd@proxy.example:3128/"
+         );
+     }
++
++    fn cf_tunnel(host: &str) -> Manual {
++        Manual::new(
++            &ManualProxy {
++                kind: ProxyKind::CfTunnel,
++                host: host.into(),
++                port: 0,
++                user: String::new(),
++                bypass: String::new(),
++            },
++            Some("tok123".into()),
++        )
++    }
++
++    #[test]
++    fn cf_tunnel_keeps_its_token_without_a_user_name() {
++        let tunnel = cf_tunnel("wss://tunnel.example.com/tunnel");
++        assert_eq!(
++            tunnel.server.credentials.as_ref().map(|c| c.password.as_str()),
++            Some("tok123")
++        );
++        // No proxy URL of its own, and its label never carries the token.
++        assert_eq!(tunnel.server.url(), None);
++        assert_eq!(tunnel.server.label(), "wss://tunnel.example.com/tunnel");
++        let config = Config {
++            app: AppProxy::Manual(tunnel.clone()),
++            accounts: HashMap::new(),
++        };
++        assert_eq!(
++            config.mail_routes(Owner::App, "imaps", "imap.example.com", 993),
++            [Route::Proxy(tunnel.server)]
++        );
++    }
++
++    #[test]
++    fn cf_tunnel_http_never_falls_back_to_direct() {
++        // A plain ws:// tunnel can't start its bridge; HTTP requests get
++        // a dead proxy address to fail against, not a direct connection.
++        let config = Config {
++            app: AppProxy::Manual(cf_tunnel("ws://tunnel.example.com/tunnel")),
++            accounts: HashMap::new(),
++        };
++        assert_eq!(
++            config.http_proxy(Owner::App, &url("https://example.com/")),
++            Some(url("socks5h://127.0.0.1:9"))
++        );
++    }
++
++    #[tokio::test]
++    async fn cf_tunnel_http_goes_through_the_local_bridge() {
++        let config = Config {
++            app: AppProxy::Manual(cf_tunnel("wss://tunnel.example.com/tunnel")),
++            accounts: HashMap::new(),
++        };
++        let proxy = config
++            .http_proxy(Owner::App, &url("https://example.com/"))
++            .unwrap();
++        assert_eq!(proxy.scheme(), "socks5h");
++        assert_eq!(proxy.host_str(), Some("127.0.0.1"));
++        assert!(proxy.port().is_some_and(|port| port != 0 && port != 9));
++        assert!(!proxy.username().is_empty());
++        // The same tunnel reuses the same bridge.
++        let again = config
++            .http_proxy(Owner::App, &url("https://example.com/"))
++            .unwrap();
++        assert_eq!(proxy, again);
++    }
+ }
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/mod.rs b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/mod.rs
+index afffdf4..5a6555b 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/mod.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/mod.rs
+@@ -5,6 +5,7 @@
+ //! proxy's error instead.
+ 
+ mod bypass;
++mod cf_tunnel;
+ mod config;
+ #[cfg(test)]
+ mod http_tests;
+@@ -58,6 +59,10 @@ pub enum ProxyKind {
+     /// SOCKS version 4a, which older system settings can name. Server names
+     /// are resolved by the proxy. Settings don't offer it.
+     Socks4a,
++    /// A Cloudflare Worker tunnel: the host is the `wss://domain/tunnel`
++    /// address, the password is the tunnel token, and the port and user
++    /// name are ignored. See `cf_tunnel`.
++    CfTunnel,
+ }
+ 
+ /// A proxy's user name and password.
+@@ -86,9 +91,12 @@ pub struct ProxyServer {
+ }
+ 
+ impl ProxyServer {
+-    /// `host:port`, with an IPv6 address in brackets.
++    /// `host:port`, with an IPv6 address in brackets. A CF tunnel is
++    /// named by its `wss://` address alone; the token is never in it.
+     pub fn label(&self) -> String {
+-        if self.host.contains(':') && !self.host.starts_with('[') {
++        if self.kind == ProxyKind::CfTunnel {
++            self.host.clone()
++        } else if self.host.contains(':') && !self.host.starts_with('[') {
+             format!("[{}]:{}", self.host, self.port)
+         } else {
+             format!("{}:{}", self.host, self.port)
+@@ -98,10 +106,17 @@ impl ProxyServer {
+     /// The proxy as reqwest takes it, with the user name and password in
+     /// it. SOCKS5 names are resolved by the proxy (`socks5h`).
+     pub fn url(&self) -> Option<url::Url> {
++        // A CF tunnel has no proxy URL of its own: HTTP requests reach it
++        // through its local SOCKS5 bridge, which `config` starts. Nothing
++        // here may turn it into a direct connection.
++        if self.kind == ProxyKind::CfTunnel {
++            return None;
++        }
+         let scheme = match self.kind {
+             ProxyKind::Socks5 => "socks5h",
+             ProxyKind::Http => "http",
+             ProxyKind::Socks4a => "socks4a",
++            ProxyKind::CfTunnel => unreachable!("returned above"),
+         };
+         let mut url = url::Url::parse(&format!("{scheme}://{}", self.label())).ok()?;
+         if let Some(credentials) = &self.credentials {
+@@ -213,6 +228,12 @@ pub fn check_server_name(host: &str) -> Result<(), ProxyError> {
+     tunnel::check_name(host)
+ }
+ 
++/// Whether `host` is a CF tunnel address that can be used: an encrypted
++/// `wss://` WebSocket address, as the proxy's host must be.
++pub fn check_cf_tunnel(host: &str) -> Result<(), ProxyError> {
++    cf_tunnel::check_url(host)
++}
++
+ /// The proxy error behind an I/O error, if a proxy caused it.
+ pub fn proxy_error(error: &io::Error) -> Option<&ProxyError> {
+     error.get_ref()?.downcast_ref()
+@@ -232,31 +253,96 @@ pub async fn connect(route: &Route, host: &str, port: u16) -> io::Result<TcpStre
+         }
+         .into());
+     }
++    let opened = if server.kind == ProxyKind::CfTunnel {
++        connect_cf_tunnel(server, host, port).await
++    } else {
++        connect_proxy(server, host, port).await
++    };
++    match opened {
++        Ok(stream) => {
++            refused::forget(server);
++            Ok(stream)
++        }
++        Err(error) => {
++            if matches!(error, ProxyError::CredentialsRejected { .. }) {
++                refused::remember(server);
++            }
++            Err(error.into())
++        }
++    }
++}
++
++/// Connect through the proxy `server` itself: TCP to it, then its tunnel
++/// handshake for `host`:`port`.
++async fn connect_proxy(
++    server: &ProxyServer,
++    host: &str,
++    port: u16,
++) -> Result<TcpStream, ProxyError> {
+     let mut stream = super::connect_tcp(&server.host, server.port)
+         .await
+         .map_err(|source| ProxyError::Unreachable {
+             proxy: server.label(),
+             source,
+         })?;
+-    let opened = tokio::time::timeout(
++    tokio::time::timeout(
+         super::timeouts::scaled(HANDSHAKE_TIMEOUT),
+         tunnel::open(&mut stream, server, host, port),
+     )
+     .await
+     .map_err(|_| ProxyError::TimedOut {
+         proxy: server.label(),
+-    })?;
+-    match opened {
+-        Ok(()) => {
+-            refused::forget(server);
+-            Ok(stream)
+-        }
+-        Err(error) => {
+-            if matches!(error, ProxyError::CredentialsRejected { .. }) {
+-                refused::remember(server);
+-            }
+-            Err(error.into())
++    })??;
++    Ok(stream)
++}
++
++/// Connect through a CF tunnel, by way of its local SOCKS5 bridge. A
++/// tunnel that can't be opened is an error here, never a direct
++/// connection to `host`.
++async fn connect_cf_tunnel(
++    server: &ProxyServer,
++    host: &str,
++    port: u16,
++) -> Result<TcpStream, ProxyError> {
++    let local = cf_tunnel::ensure_bridge(server)?;
++    let bridge = ProxyServer {
++        kind: ProxyKind::Socks5,
++        host: "127.0.0.1".into(),
++        port: local.port,
++        credentials: Some(cf_tunnel::bridge_credentials(&local)),
++    };
++    connect_proxy(&bridge, host, port)
++        .await
++        .map_err(|error| match cf_tunnel::take_failure(server, host, port) {
++            // The bridge recorded why the Worker turned this target
++            // away; that is the error to report, not the SOCKS5 code.
++            Some(failure) => failure.into_proxy_error(server, host, port),
++            None => relabel(error, server),
++        })
++}
++
++/// `error` naming `server` as the proxy, for errors a CF tunnel's local
++/// bridge reported under its own loopback address.
++fn relabel(error: ProxyError, server: &ProxyServer) -> ProxyError {
++    let proxy = server.label();
++    match error {
++        ProxyError::Unreachable { source, .. } => ProxyError::Unreachable { proxy, source },
++        ProxyError::TimedOut { .. } => ProxyError::TimedOut { proxy },
++        ProxyError::CredentialsNeeded { .. } => ProxyError::CredentialsNeeded { proxy },
++        ProxyError::CredentialsRejected { .. } => ProxyError::CredentialsRejected { proxy },
++        ProxyError::UnsupportedSignIn { offered, .. } => {
++            ProxyError::UnsupportedSignIn { proxy, offered }
+         }
++        ProxyError::Refused {
++            target, reason, ..
++        } => ProxyError::Refused {
++            proxy,
++            target,
++            reason,
++        },
++        ProxyError::Protocol { detail, .. } => ProxyError::Protocol { proxy, detail },
++        ProxyError::Io { source, .. } => ProxyError::Io { proxy, source },
++        settings @ ProxyError::Settings(_) => settings,
+     }
+ }
+ 
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/settings.rs b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/settings.rs
+index 611f6d0..7636ce5 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/settings.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/settings.rs
+@@ -47,9 +47,18 @@ pub struct ManualProxy {
+ }
+ 
+ impl ManualProxy {
+-    /// Whether the proxy can be used: a server name and a port.
++    /// Whether the proxy can be used: a server name and a port, or for a
++    /// CF tunnel its `wss://` address (its port is ignored).
+     pub fn is_complete(&self) -> bool {
+-        !self.host.trim().is_empty() && self.port != 0
++        if self.kind == ProxyKind::CfTunnel {
++            let host = self.host.trim();
++            host.len() > "wss://".len()
++                && host
++                    .get(.."wss://".len())
++                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"))
++        } else {
++            !self.host.trim().is_empty() && self.port != 0
++        }
+     }
+ }
+ 
+@@ -102,6 +111,27 @@ mod tests {
+         assert_eq!(serde_json::from_value::<AccountProxy>(stored).unwrap(), own);
+     }
+ 
++    #[test]
++    fn cf_tunnel_stored_form() {
++        let tunnel = ManualProxy {
++            kind: ProxyKind::CfTunnel,
++            host: "wss://tunnel.example.com/tunnel".into(),
++            port: 0,
++            user: String::new(),
++            bypass: String::new(),
++        };
++        assert!(tunnel.is_complete());
++        let stored = serde_json::to_value(&tunnel).unwrap();
++        assert_eq!(stored["kind"], "cfTunnel");
++        assert_eq!(serde_json::from_value::<ManualProxy>(stored).unwrap(), tunnel);
++        // Plain ws:// is not a complete tunnel: encrypted only.
++        let plain = ManualProxy {
++            host: "ws://tunnel.example.com/tunnel".into(),
++            ..tunnel
++        };
++        assert!(!plain.is_complete());
++    }
++
+     #[test]
+     fn settings_saved_before_proxies_existed_use_the_system() {
+         let settings: ProxySettings = serde_json::from_str("{}").unwrap();
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/tunnel.rs b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/tunnel.rs
+index c923c25..a8ccd73 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/tunnel.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/tunnel.rs
+@@ -32,6 +32,11 @@ where
+         ProxyKind::Socks5 => socks5(stream, server, &target, port).await,
+         ProxyKind::Http => http_connect(stream, server, &target, port).await,
+         ProxyKind::Socks4a => socks4a(stream, server, &target, port).await,
++        // A CF tunnel is reached through its local SOCKS5 bridge (see
++        // `cf_tunnel`), never by dialing the wss:// address as a proxy.
++        ProxyKind::CfTunnel => Err(ProxyError::Settings(
++            "a CF tunnel connects through its local bridge".into(),
++        )),
+     }
+ }
+ 
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/network.rs b/flectar-mail-lite/crates/flectar-mail-core/src/network.rs
+index 2320d2b..1db397e 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/network.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/network.rs
+@@ -268,10 +268,11 @@ impl Core {
+         proxy::set_account(account_id, choice);
+     }
+ 
+-    /// The password of a proxy that asks for a user name. A keyring that
+-    /// can't be read leaves it out, so the proxy says it wants one.
++    /// The password of a proxy that asks for a user name, or a CF
++    /// tunnel's token, which needs none. A keyring that can't be read
++    /// leaves it out, so the proxy says it wants one.
+     async fn proxy_password_for(&self, owner: i64, manual: &ManualProxy) -> Option<String> {
+-        if manual.user.trim().is_empty() {
++        if manual.kind != ProxyKind::CfTunnel && manual.user.trim().is_empty() {
+             return None;
+         }
+         match self.saved_proxy_password(owner).await {
+@@ -300,8 +301,9 @@ impl Core {
+         manual: &ManualProxy,
+         password: ProxyPassword,
+     ) -> Result<()> {
+-        // A proxy without a user name takes no password.
+-        if manual.user.trim().is_empty() {
++        // A proxy without a user name takes no password, except a CF
++        // tunnel, whose password is its token.
++        if manual.kind != ProxyKind::CfTunnel && manual.user.trim().is_empty() {
+             return self.forget_proxy_password(owner).await;
+         }
+         match password {
+@@ -316,6 +318,14 @@ impl Core {
+                         "The password is longer than a SOCKS5 proxy accepts.".into(),
+                     ));
+                 }
++                if manual.kind == ProxyKind::CfTunnel
++                    && !password.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
++                {
++                    return Err(CoreError::Other(
++                        "The tunnel token contains spaces or other characters a header can't carry."
++                            .into(),
++                    ));
++                }
+                 credentials::store_async(
+                     self.credentials.clone(),
+                     owner,
+@@ -408,30 +418,43 @@ fn checked_settings(mut settings: ProxySettings) -> Result<ProxySettings> {
+ 
+ fn checked_manual(mut manual: ManualProxy) -> Result<ManualProxy> {
+     let host = manual.host.trim();
+-    // An IPv6 address may come in brackets, as in a URL.
+-    manual.host = host
+-        .strip_prefix('[')
+-        .and_then(|host| host.strip_suffix(']'))
+-        .unwrap_or(host)
+-        .to_owned();
+-    manual.user = manual.user.trim().to_owned();
+-    manual.bypass = manual.bypass.trim().to_owned();
+-    if manual.host.is_empty() || manual.port == 0 {
+-        return Err(CoreError::Other(
+-            "Enter the proxy's server and port.".into(),
+-        ));
+-    }
+-    proxy::check_server_name(&manual.host).map_err(|_| {
+-        CoreError::Other(format!("{} isn't a server name or address.", manual.host))
+-    })?;
+-    if manual.kind == ProxyKind::Socks4a {
+-        return Err(CoreError::Other("Choose a SOCKS5 or HTTP proxy.".into()));
+-    }
+-    if manual.kind == ProxyKind::Socks5 && manual.user.len() > 255 {
+-        return Err(CoreError::Other(
+-            "The user name is longer than a SOCKS5 proxy accepts.".into(),
+-        ));
++    if manual.kind == ProxyKind::CfTunnel {
++        // The host is the tunnel's wss:// address; the port and user
++        // name are ignored. Only encrypted WebSocket is accepted.
++        manual.host = host.to_owned();
++        manual.user = String::new();
++        proxy::check_cf_tunnel(&manual.host).map_err(|error| match error {
++            ProxyError::Settings(detail) => CoreError::Other(detail),
++            other => CoreError::Other(other.to_string()),
++        })?;
++    } else {
++        // An IPv6 address may come in brackets, as in a URL.
++        manual.host = host
++            .strip_prefix('[')
++            .and_then(|host| host.strip_suffix(']'))
++            .unwrap_or(host)
++            .to_owned();
++        manual.user = manual.user.trim().to_owned();
++        if manual.host.is_empty() || manual.port == 0 {
++            return Err(CoreError::Other(
++                "Enter the proxy's server and port.".into(),
++            ));
++        }
++        proxy::check_server_name(&manual.host).map_err(|_| {
++            CoreError::Other(format!("{} isn't a server name or address.", manual.host))
++        })?;
++        if manual.kind == ProxyKind::Socks4a {
++            return Err(CoreError::Other(
++                "Choose a SOCKS5, HTTP or CF tunnel proxy.".into(),
++            ));
++        }
++        if manual.kind == ProxyKind::Socks5 && manual.user.len() > 255 {
++            return Err(CoreError::Other(
++                "The user name is longer than a SOCKS5 proxy accepts.".into(),
++            ));
++        }
+     }
++    manual.bypass = manual.bypass.trim().to_owned();
+     let unreadable = Bypass::unreadable(&manual.bypass);
+     if !unreadable.is_empty() {
+         return Err(CoreError::Other(format!(
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/network_tests.rs b/flectar-mail-lite/crates/flectar-mail-core/src/network_tests.rs
+index 4125df5..8ec2b9f 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/network_tests.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/network_tests.rs
+@@ -255,3 +255,67 @@ async fn deleting_all_local_data_goes_back_to_the_default_proxy() {
+     );
+     reset();
+ }
++
++#[test]
++fn a_cf_tunnel_needs_only_its_wss_address() {
++    let tunnel = ManualProxy {
++        kind: ProxyKind::CfTunnel,
++        host: " wss://tunnel.example.com/tunnel ".into(),
++        port: 0,
++        user: "ignored".into(),
++        bypass: String::new(),
++    };
++    let checked = checked_manual(tunnel).unwrap();
++    assert_eq!(checked.host, "wss://tunnel.example.com/tunnel");
++    assert_eq!(checked.user, "");
++
++    // Plain ws:// would send the token unencrypted: refused.
++    let plain = ManualProxy {
++        kind: ProxyKind::CfTunnel,
++        host: "ws://tunnel.example.com/tunnel".into(),
++        port: 0,
++        user: String::new(),
++        bypass: String::new(),
++    };
++    assert!(checked_manual(plain).is_err());
++}
++
++#[tokio::test]
++async fn a_cf_tunnel_token_is_saved_without_a_user_name() {
++    let _turn = proxy::test_turns::take();
++    let directory = tempfile::tempdir().unwrap();
++    let core = core(&directory).await;
++    core.set_network_settings(
++        ProxySettings {
++            mode: ProxyMode::Manual,
++            manual: ManualProxy {
++                kind: ProxyKind::CfTunnel,
++                host: "wss://tunnel.example.com/tunnel".into(),
++                port: 0,
++                user: String::new(),
++                bypass: "*".into(),
++            },
++        },
++        ProxyPassword::Set("tok123".into()),
++    )
++    .await
++    .unwrap();
++    let saved = core.network_settings().await.unwrap();
++    assert_eq!(saved.proxy.manual.kind, ProxyKind::CfTunnel);
++    assert!(saved.password_saved);
++    assert!(
++        matches!(
++            &proxy::app_in_force(),
++            AppProxy::Manual(manual)
++                if manual.server.kind == ProxyKind::CfTunnel
++                    && manual
++                        .server
++                        .credentials
++                        .as_ref()
++                        .is_some_and(|credentials| credentials.password == "tok123")
++        ),
++        "{:?}",
++        proxy::app_in_force()
++    );
++    reset();
++}
+diff --git a/flectar-mail-lite/src/account_controller.rs b/flectar-mail-lite/src/account_controller.rs
+index 4a71cb6..bd45115 100644
+--- a/flectar-mail-lite/src/account_controller.rs
++++ b/flectar-mail-lite/src/account_controller.rs
+@@ -566,6 +566,13 @@ pub(super) fn apply_connected_accounts(
+                     flectar_mail_core::net::proxy::AccountProxy::Own(_) => 2,
+                 },
+                 lite_proxy_label: match &config.settings.connection.proxy {
++                    // A CF tunnel's host is its whole wss:// address.
++                    flectar_mail_core::net::proxy::AccountProxy::Own(manual)
++                        if manual.kind
++                            == flectar_mail_core::net::proxy::ProxyKind::CfTunnel =>
++                    {
++                        manual.host.clone().into()
++                    }
+                     flectar_mail_core::net::proxy::AccountProxy::Own(manual)
+                         if manual.is_complete() =>
+                     {
+@@ -573,11 +580,14 @@ pub(super) fn apply_connected_accounts(
+                     }
+                     _ => slint::SharedString::default(),
+                 },
++                // 0 SOCKS5, 1 HTTP, 2 CF tunnel.
+                 lite_proxy_kind: match &config.settings.connection.proxy {
+-                    flectar_mail_core::net::proxy::AccountProxy::Own(manual)
+-                        if manual.kind == flectar_mail_core::net::proxy::ProxyKind::Http =>
+-                    {
+-                        1
++                    flectar_mail_core::net::proxy::AccountProxy::Own(manual) => {
++                        match manual.kind {
++                            flectar_mail_core::net::proxy::ProxyKind::Http => 1,
++                            flectar_mail_core::net::proxy::ProxyKind::CfTunnel => 2,
++                            _ => 0,
++                        }
+                     }
+                     _ => 0,
+                 },
+diff --git a/flectar-mail-lite/src/main.rs b/flectar-mail-lite/src/main.rs
+index b4e1602..8c53693 100644
+--- a/flectar-mail-lite/src/main.rs
++++ b/flectar-mail-lite/src/main.rs
+@@ -7772,26 +7772,49 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+                 1 => flectar_mail_core::net::proxy::AccountProxy::Direct,
+                 2 => {
+                     let host = app.get_account_proxy_host().trim().to_owned();
+-                    let Some(proxy_port) = port(&app.get_account_proxy_port()) else {
+-                        app.set_sync_status(UiMessage::plain(
+-                            "Proxy port must be between 1 and 65535.",
+-                        ));
+-                        return;
++                    let kind = match app.get_account_proxy_kind() {
++                        1 => flectar_mail_core::net::proxy::ProxyKind::Http,
++                        2 => flectar_mail_core::net::proxy::ProxyKind::CfTunnel,
++                        _ => flectar_mail_core::net::proxy::ProxyKind::Socks5,
+                     };
+-                    if host.is_empty() {
+-                        app.set_sync_status(UiMessage::plain("Enter the proxy server."));
+-                        return;
+-                    }
++                    // CF tunnel: host is the wss:// address, the token is
++                    // the proxy password in the keyring; no port or user.
++                    // ws:// is rejected: encrypted transport only.
++                    let (proxy_port, user) =
++                        if kind == flectar_mail_core::net::proxy::ProxyKind::CfTunnel {
++                            let valid = host
++                                .strip_prefix("wss://")
++                                .is_some_and(|rest| {
++                                    !rest.is_empty()
++                                        && !rest.starts_with('/')
++                                        && !rest.chars().any(char::is_whitespace)
++                                });
++                            if !valid {
++                                app.set_sync_status(UiMessage::plain(
++                                    "Enter the tunnel address, starting with wss://.",
++                                ));
++                                return;
++                            }
++                            (0, String::new())
++                        } else {
++                            let Some(proxy_port) = port(&app.get_account_proxy_port()) else {
++                                app.set_sync_status(UiMessage::plain(
++                                    "Proxy port must be between 1 and 65535.",
++                                ));
++                                return;
++                            };
++                            if host.is_empty() {
++                                app.set_sync_status(UiMessage::plain("Enter the proxy server."));
++                                return;
++                            }
++                            (proxy_port, app.get_account_proxy_user().trim().to_owned())
++                        };
+                     flectar_mail_core::net::proxy::AccountProxy::Own(
+                         flectar_mail_core::net::proxy::ManualProxy {
+-                            kind: if app.get_account_proxy_kind() == 1 {
+-                                flectar_mail_core::net::proxy::ProxyKind::Http
+-                            } else {
+-                                flectar_mail_core::net::proxy::ProxyKind::Socks5
+-                            },
++                            kind,
+                             host,
+                             port: proxy_port,
+-                            user: app.get_account_proxy_user().trim().to_owned(),
++                            user,
+                             bypass: String::new(),
+                         },
+                     )
+diff --git a/flectar-mail-lite/src/network.rs b/flectar-mail-lite/src/network.rs
+index 7ff5453..2375908 100644
+--- a/flectar-mail-lite/src/network.rs
++++ b/flectar-mail-lite/src/network.rs
+@@ -56,15 +56,16 @@ const fn mode_index(mode: ProxyMode) -> i32 {
+ const fn kind_index(kind: ProxyKind) -> i32 {
+     match kind {
+         ProxyKind::Http => 1,
++        ProxyKind::CfTunnel => 2,
+         ProxyKind::Socks5 | ProxyKind::Socks4a => 0,
+     }
+ }
+ 
+ fn kind(index: i32) -> ProxyKind {
+-    if index == 1 {
+-        ProxyKind::Http
+-    } else {
+-        ProxyKind::Socks5
++    match index {
++        1 => ProxyKind::Http,
++        2 => ProxyKind::CfTunnel,
++        _ => ProxyKind::Socks5,
+     }
+ }
+ 
+@@ -76,22 +77,56 @@ fn port_text(port: u16) -> SharedString {
+     }
+ }
+ 
+-/// `host:port` of a proxy typed in, as a row sums it up.
++/// `host:port` of a proxy typed in, as a row sums it up. A CF tunnel's
++/// host is its whole wss:// address, with no port to add.
+ fn label(manual: &ManualProxy) -> String {
+-    if manual.host.contains(':') {
++    if manual.kind == ProxyKind::CfTunnel {
++        manual.host.clone()
++    } else if manual.host.contains(':') {
+         format!("[{}]:{}", manual.host, manual.port)
+     } else {
+         format!("{}:{}", manual.host, manual.port)
+     }
+ }
+ 
+-/// A proxy from the fields the page shows, or `None` for a port that isn't
+-/// one.
+-fn typed(kind_index: i32, host: &str, port: &str, user: &str, bypass: &str) -> Option<ManualProxy> {
+-    let port = port.trim().parse::<u16>().ok().filter(|port| *port != 0)?;
+-    Some(ManualProxy {
+-        kind: kind(kind_index),
+-        host: host.trim().to_owned(),
++/// A proxy from the fields the page shows, or the `NetworkWords.failure`
++/// name for a port that isn't one or a tunnel address that isn't wss://
++/// (plain ws:// is refused; there is no unencrypted fallback). A CF
++/// tunnel's host is the tunnel address and its saved password the token,
++/// so its port and user fields don't apply and are dropped.
++fn typed(
++    kind_index: i32,
++    host: &str,
++    port: &str,
++    user: &str,
++    bypass: &str,
++) -> Result<ManualProxy, &'static str> {
++    let kind = kind(kind_index);
++    let host = host.trim();
++    if kind == ProxyKind::CfTunnel {
++        let valid = host.strip_prefix("wss://").is_some_and(|rest| {
++            !rest.is_empty() && !rest.starts_with('/') && !rest.chars().any(char::is_whitespace)
++        });
++        if !valid {
++            return Err("tunnel-address");
++        }
++        return Ok(ManualProxy {
++            kind,
++            host: host.to_owned(),
++            port: 0,
++            user: String::new(),
++            bypass: bypass.trim().to_owned(),
++        });
++    }
++    let port = port
++        .trim()
++        .parse::<u16>()
++        .ok()
++        .filter(|port| *port != 0)
++        .ok_or("port")?;
++    Ok(ManualProxy {
++        kind,
++        host: host.to_owned(),
+         port,
+         user: user.trim().to_owned(),
+         bypass: bypass.trim().to_owned(),
+@@ -239,15 +274,18 @@ fn choose_mode(app: &AppWindow, index: i32) {
+ /// Save the proxy the page shows, then check it.
+ fn save(app: &AppWindow, typed_password: String) {
+     let ui = app.global::<Network>();
+-    let Some(manual) = typed(
++    let manual = match typed(
+         ui.get_kind_index(),
+         &ui.get_host(),
+         &ui.get_port(),
+         &ui.get_user(),
+         &ui.get_bypass(),
+-    ) else {
+-        set_state(app, "failed", Some(("port", String::new())));
+-        return;
++    ) {
++        Ok(manual) => manual,
++        Err(failure) => {
++            set_state(app, "failed", Some((failure, String::new())));
++            return;
++        }
+     };
+     let settings = ProxySettings {
+         mode: ProxyMode::Manual,
+@@ -371,15 +409,18 @@ fn save_edited_account(app: &AppWindow, typed_password: String) {
+     }
+     // An account's own proxy has no list of servers to skip: it serves the
+     // account's own servers.
+-    let Some(manual) = typed(
++    let manual = match typed(
+         ui.get_account_kind_index(),
+         &ui.get_account_host(),
+         &ui.get_account_port(),
+         &ui.get_account_user(),
+         "",
+-    ) else {
+-        set_account_state(app, "failed", Some(("port", String::new())));
+-        return;
++    ) {
++        Ok(manual) => manual,
++        Err(failure) => {
++            set_account_state(app, "failed", Some((failure, String::new())));
++            return;
++        }
+     };
+     save_account(
+         app,
+@@ -570,7 +611,7 @@ mod tests {
+     fn reads_the_fields_the_page_shows() {
+         assert_eq!(
+             typed(1, " proxy.example ", " 3128 ", " ana ", " .example.com "),
+-            Some(ManualProxy {
++            Ok(ManualProxy {
+                 kind: ProxyKind::Http,
+                 host: "proxy.example".into(),
+                 port: 3128,
+@@ -579,8 +620,25 @@ mod tests {
+             })
+         );
+         for port in ["", "0", "65536", "80a"] {
+-            assert_eq!(typed(0, "proxy.example", port, "", ""), None, "{port}");
++            assert_eq!(typed(0, "proxy.example", port, "", ""), Err("port"), "{port}");
++        }
++        // A CF tunnel needs no port or user, and only a wss:// address:
++        // plain ws:// is refused.
++        assert_eq!(
++            typed(2, " wss://example.com/tunnel ", "", "ana", ""),
++            Ok(ManualProxy {
++                kind: ProxyKind::CfTunnel,
++                host: "wss://example.com/tunnel".into(),
++                port: 0,
++                user: String::new(),
++                bypass: String::new(),
++            })
++        );
++        for host in ["ws://example.com/tunnel", "example.com/tunnel", "wss://", "wss:///tunnel"] {
++            assert_eq!(typed(2, host, "", "", ""), Err("tunnel-address"), "{host}");
+         }
++        assert_eq!(kind_index(ProxyKind::CfTunnel), 2);
++        assert_eq!(kind(2), ProxyKind::CfTunnel);
+         assert_eq!(password(String::new()), ProxyPassword::Keep);
+         assert_eq!(password("x".into()), ProxyPassword::Set("x".into()));
+     }
+@@ -594,6 +652,15 @@ mod tests {
+         };
+         assert_eq!(label(&manual("proxy.example")), "proxy.example:1080");
+         assert_eq!(label(&manual("2001:db8::7")), "[2001:db8::7]:1080");
++        assert_eq!(
++            label(&ManualProxy {
++                kind: ProxyKind::CfTunnel,
++                host: "wss://example.com/tunnel".into(),
++                port: 0,
++                ..ManualProxy::default()
++            }),
++            "wss://example.com/tunnel"
++        );
+     }
+ 
+     #[test]
+diff --git a/flectar-mail-lite/ui/components/mail-security-fields.slint b/flectar-mail-lite/ui/components/mail-security-fields.slint
+index 5b5c6ee..3e4df4a 100644
+--- a/flectar-mail-lite/ui/components/mail-security-fields.slint
++++ b/flectar-mail-lite/ui/components/mail-security-fields.slint
+@@ -160,7 +160,9 @@ export component MailAdvancedFields inherits VerticalBox {
+     in-out property <string> smtp-username;
+     in-out property <string> smtp-password;
+     // Lite: the account's own proxy, chosen while adding or editing.
+-    // Mode: 0 follow the app, 1 direct, 2 its own; kind 0 SOCKS5, 1 HTTP.
++    // Mode: 0 follow the app, 1 direct, 2 its own; kind 0 SOCKS5, 1 HTTP,
++    // 2 CF tunnel (proxy-host is the wss:// tunnel address, proxy-password
++    // its token; port and user don't apply).
+     in-out property <int> proxy-mode: 0;
+     in-out property <int> proxy-kind: 0;
+     in-out property <string> proxy-host;
+@@ -303,17 +305,18 @@ export component MailAdvancedFields inherits VerticalBox {
+                     width: 120px;
+                     height: LayoutMetrics.medium-control-height;
+                     enabled: root.enabled;
+-                    model: ["SOCKS5", "HTTP"];
++                    model: ["SOCKS5", "HTTP", "CF 隧道"];
+                     current-index <=> root.proxy-kind;
+                 }
+-                FormField { horizontal-stretch: 1; label: @tr("Proxy server"); value <=> root.proxy-host; placeholder: "proxy.example.com"; label-color: AppTheme.secondary; }
+-                FormField { width: 88px; label: @tr("Port"); value <=> root.proxy-port; placeholder: root.proxy-kind == 0 ? "1080" : "3128"; label-color: AppTheme.secondary; }
++                FormField { horizontal-stretch: 1; label: root.proxy-kind == 2 ? @tr("Tunnel address") : @tr("Proxy server"); value <=> root.proxy-host; placeholder: root.proxy-kind == 2 ? "wss://example.com/tunnel" : "proxy.example.com"; label-color: AppTheme.secondary; }
++                if root.proxy-kind != 2 : FormField { width: 88px; label: @tr("Port"); value <=> root.proxy-port; placeholder: root.proxy-kind == 0 ? "1080" : "3128"; label-color: AppTheme.secondary; }
+             }
+             if root.proxy-mode == 2 : HorizontalBox {
+                 padding: 0px;
+                 spacing: 8px;
+-                FormField { horizontal-stretch: 1; label: @tr("Proxy user name"); value <=> root.proxy-user; label-color: AppTheme.secondary; }
+-                FormField { horizontal-stretch: 1; label: @tr("Proxy password"); value <=> root.proxy-password; input-type: InputType.password; label-color: AppTheme.secondary; }
++                if root.proxy-kind != 2 : FormField { horizontal-stretch: 1; label: @tr("Proxy user name"); value <=> root.proxy-user; label-color: AppTheme.secondary; }
++                // For the CF tunnel this is its token, still masked.
++                FormField { horizontal-stretch: 1; label: root.proxy-kind == 2 ? "Token" : @tr("Proxy password"); value <=> root.proxy-password; input-type: InputType.password; label-color: AppTheme.secondary; }
+             }
+         }
+         HorizontalBox {
+diff --git a/flectar-mail-lite/ui/lite.slint b/flectar-mail-lite/ui/lite.slint
+index 1e3a465..3108bfa 100644
+--- a/flectar-mail-lite/ui/lite.slint
++++ b/flectar-mail-lite/ui/lite.slint
+@@ -637,6 +637,7 @@ export component LiteAccountSection inherits VerticalLayout {
+     }
+     if Network.editing-account == root.account-id : ProxyFields {
+         compact: root.compact;
++        allow-cf-tunnel: true;
+         body-text: root.body-text;
+         secondary-text: root.faint-text;
+         faint-text: root.faint-text;
+@@ -656,7 +657,8 @@ export component LiteAccountSection inherits VerticalLayout {
+             primary: true;
+             text: @tr("Save");
+             enabled: Network.account-state != "saving" && Network.account-state != "checking"
+-                && Network.account-host != "" && Network.account-port != "";
++                && Network.account-host != ""
++                && (Network.account-kind-index == 2 || Network.account-port != "");
+             clicked => {
+                 Network.save-account(root.proxy-password);
+                 root.proxy-password = "";
+diff --git a/flectar-mail-lite/ui/network.slint b/flectar-mail-lite/ui/network.slint
+index 36fe953..1b57601 100644
+--- a/flectar-mail-lite/ui/network.slint
++++ b/flectar-mail-lite/ui/network.slint
+@@ -23,7 +23,7 @@ export global Network {
+ 
+     // 0 the system's settings, 1 no proxy, 2 a proxy typed in.
+     in-out property <int> mode-index;
+-    // 0 SOCKS5, 1 HTTP.
++    // 0 SOCKS5, 1 HTTP. (An account's own proxy also has 2, the CF tunnel.)
+     in-out property <int> kind-index;
+     in-out property <string> host;
+     in-out property <string> port;
+@@ -44,6 +44,8 @@ export global Network {
+     in property <[AccountProxyRow]> accounts;
+     // The account whose own proxy is open to change, or -1.
+     in-out property <int> editing-account: -1;
++    // 0 SOCKS5, 1 HTTP, 2 CF tunnel (host is the wss:// tunnel address,
++    // the saved password its token; port and user don't apply).
+     in-out property <int> account-kind-index;
+     in-out property <string> account-host;
+     in-out property <string> account-port;
+@@ -110,6 +112,8 @@ component Field inherits VerticalLayout {
+ // Exported for the account card's own proxy section (ui/lite.slint).
+ export component ProxyFields inherits VerticalLayout {
+     in property <bool> compact;
++    // An account's own proxy may also be a CF tunnel; the app's may not.
++    in property <bool> allow-cf-tunnel: false;
+     in property <color> body-text;
+     in property <color> secondary-text;
+     in property <color> faint-text;
+@@ -128,8 +132,10 @@ export component ProxyFields inherits VerticalLayout {
+         title: @tr("Kind of proxy");
+         description: root.kind-index == 0
+             ? @tr("The proxy looks up the servers' names too, so this computer's network doesn't see them.")
++            : root.kind-index == 2
++            ? @tr("Mail goes through your Cloudflare tunnel. Enter its wss:// address and token.")
+             : @tr("Many HTTP proxies only let web connections through, so mail servers may be refused.");
+-        choices: ["SOCKS5", "HTTP"];
++        choices: root.allow-cf-tunnel ? ["SOCKS5", "HTTP", "CF 隧道"] : ["SOCKS5", "HTTP"];
+         selected-index <=> root.kind-index;
+         title-color: root.body-text;
+         description-color: root.faint-text;
+@@ -139,13 +145,13 @@ export component ProxyFields inherits VerticalLayout {
+         spacing: 12px;
+         Field {
+             horizontal-stretch: 1;
+-            label: @tr("Server");
+-            placeholder: "proxy.example.com";
++            label: root.kind-index == 2 ? @tr("Tunnel address") : @tr("Server");
++            placeholder: root.kind-index == 2 ? "wss://example.com/tunnel" : "proxy.example.com";
+             label-color: root.secondary-text;
+             text <=> root.host;
+             edited => { root.edited(); }
+         }
+-        Field {
++        if root.kind-index != 2 : Field {
+             width: 96px;
+             label: @tr("Port");
+             placeholder: root.kind-index == 0 ? "1080" : "3128";
+@@ -155,20 +161,20 @@ export component ProxyFields inherits VerticalLayout {
+         }
+     }
+     if root.compact : Field {
+-        label: @tr("Server");
+-        placeholder: "proxy.example.com";
++        label: root.kind-index == 2 ? @tr("Tunnel address") : @tr("Server");
++        placeholder: root.kind-index == 2 ? "wss://example.com/tunnel" : "proxy.example.com";
+         label-color: root.secondary-text;
+         text <=> root.host;
+         edited => { root.edited(); }
+     }
+-    if root.compact : Field {
++    if root.compact && root.kind-index != 2 : Field {
+         label: @tr("Port");
+         placeholder: root.kind-index == 0 ? "1080" : "3128";
+         label-color: root.secondary-text;
+         text <=> root.port;
+         edited => { root.edited(); }
+     }
+-    Field {
++    if root.kind-index != 2 : Field {
+         label: @tr("User name, if the proxy asks for one");
+         placeholder: "";
+         label-color: root.secondary-text;
+@@ -178,19 +184,20 @@ export component ProxyFields inherits VerticalLayout {
+     if root.password-saved : HorizontalLayout {
+         spacing: 12px;
+         Text {
+-            text: @tr("A password is saved.");
++            text: root.kind-index == 2 ? @tr("A token is saved.") : @tr("A password is saved.");
+             color: root.body-text;
+             vertical-alignment: center;
+             wrap: word-wrap;
+         }
+         Button {
+             width: max(80px, self.content-width);
+-            text: @tr("Remove password");
++            text: root.kind-index == 2 ? @tr("Remove token") : @tr("Remove password");
+             clicked => { root.remove-password(); }
+         }
+     }
+     if !root.password-saved : Field {
+-        label: @tr("Password");
++        // For the CF tunnel this is its token, still masked.
++        label: root.kind-index == 2 ? "Token" : @tr("Password");
+         placeholder: "";
+         secret: true;
+         label-color: root.secondary-text;
+@@ -213,6 +220,7 @@ export global NetworkWords {
+     // proxy said, where a sentence names it.
+     public pure function failure(failure: string, detail: string) -> string {
+         return failure == "port" ? @tr("Enter a port from 1 to 65535.")
++            : failure == "tunnel-address" ? @tr("Enter the tunnel address, starting with wss://.")
+             : failure == "unreachable" ? @tr("The proxy can't be reached. Check its server and port.")
+             : failure == "timeout" ? @tr("The proxy didn't answer in time.")
+             : failure == "credentials-needed" ? @tr("The proxy asks for a user name and password.")
+@@ -403,6 +411,7 @@ export component NetworkPage inherits VerticalLayout {
+                 }
+                 if Network.editing-account == account.id : ProxyFields {
+                     compact: root.compact;
++                    allow-cf-tunnel: true;
+                     body-text: root.body-text;
+                     secondary-text: root.secondary-text;
+                     faint-text: root.faint-text;
+@@ -423,7 +432,8 @@ export component NetworkPage inherits VerticalLayout {
+                         primary: true;
+                         text: @tr("Save");
+                         enabled: Network.account-state != "saving" && Network.account-state != "checking"
+-                            && Network.account-host != "" && Network.account-port != "";
++                            && Network.account-host != ""
++                            && (Network.account-kind-index == 2 || Network.account-port != "");
+                         clicked => {
+                             Network.save-account(root.account-password);
+                             root.account-password = "";
