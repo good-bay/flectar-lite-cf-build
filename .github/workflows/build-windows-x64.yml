@@ -1,0 +1,67 @@
+name: Build Flectar-Mail-Lite v0.1.4 CF tunnel (Windows x64 green)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    steps:
+      - name: Check out patch repository
+        uses: actions/checkout@v4
+
+      - name: Clone exact v0.1.4 source and apply CF tunnel patch
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch flectar-mail-lite-v0.1.4 https://github.com/djbadboy-56959566-qq-com/soft.git soft
+          if ($LASTEXITCODE -ne 0) { throw "clone failed" }
+          git -C soft apply --check ../flectar-v0.1.4-cf-tunnel.patch
+          if ($LASTEXITCODE -ne 0) { throw "patch does not apply cleanly" }
+          git -C soft apply ../flectar-v0.1.4-cf-tunnel.patch
+          if ($LASTEXITCODE -ne 0) { throw "patch apply failed" }
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Windows x64 release
+        shell: pwsh
+        working-directory: soft/flectar-mail-lite
+        run: |
+          cargo build --locked --release --no-default-features --features remote-content --bin flectar-mail
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+      - name: Package green portable zip
+        shell: pwsh
+        working-directory: soft/flectar-mail-lite
+        run: |
+          New-Item -ItemType Directory -Force target/package/windows | Out-Null
+          New-Item -ItemType Directory -Force "target/package/windows/LICENSES/Google Sans Flex" | Out-Null
+          New-Item -ItemType Directory -Force "target/package/windows/LICENSES/Noto Emoji" | Out-Null
+          python scripts/stage-pdfium.py win-x64 target/package/windows
+          if ($LASTEXITCODE -ne 0) { throw "PDFium staging failed" }
+          Copy-Item target/release/flectar-mail.exe target/package/windows/
+          Copy-Item README.md target/package/windows/
+          Copy-Item LICENSE target/package/windows/
+          Copy-Item LICENSES/* target/package/windows/LICENSES/ -Recurse -Force
+          Copy-Item THIRD_PARTY_NOTICES.md target/package/windows/
+          Copy-Item "resources/fonts/google-sans-flex/OFL.txt" "target/package/windows/LICENSES/Google Sans Flex/"
+          Copy-Item "resources/fonts/google-sans-flex/README.md" "target/package/windows/LICENSES/Google Sans Flex/"
+          Copy-Item "resources/fonts/noto-emoji/OFL.txt" "target/package/windows/LICENSES/Noto Emoji/"
+          Copy-Item "resources/fonts/noto-emoji/README.md" "target/package/windows/LICENSES/Noto Emoji/"
+          Compress-Archive -Path target/package/windows/* -DestinationPath target/Flectar-Mail-Lite-v0.1.4-cf-tunnel-windows-x64.zip -Force
+          $hash = (Get-FileHash target/Flectar-Mail-Lite-v0.1.4-cf-tunnel-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  Flectar-Mail-Lite-v0.1.4-cf-tunnel-windows-x64.zip" | Out-File -Encoding ascii target/SHA256.txt
+          Get-Item target/Flectar-Mail-Lite-v0.1.4-cf-tunnel-windows-x64.zip | Select-Object Name, Length
+          Get-Content target/SHA256.txt
+
+      - name: Upload green zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flectar-Mail-Lite-v0.1.4-cf-tunnel-windows-x64
+          path: |
+            soft/flectar-mail-lite/target/Flectar-Mail-Lite-v0.1.4-cf-tunnel-windows-x64.zip
+            soft/flectar-mail-lite/target/SHA256.txt
+          if-no-files-found: error
