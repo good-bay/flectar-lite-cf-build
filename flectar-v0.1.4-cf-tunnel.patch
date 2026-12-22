@@ -2166,9 +2166,18 @@ index 4a71cb6..bd45115 100644
                      _ => 0,
                  },
 diff --git a/flectar-mail-lite/src/account_discovery.rs b/flectar-mail-lite/src/account_discovery.rs
-index ee4c58f..23b981d 100644
+index ee4c58f..e2b0edb 100644
 --- a/flectar-mail-lite/src/account_discovery.rs
 +++ b/flectar-mail-lite/src/account_discovery.rs
+@@ -6,7 +6,7 @@
+ //! suggestion, is filled in.
+ 
+ use super::*;
+-use flectar_mail_core::accounts::autoconfig::{self, Discovery, Source};
++use flectar_mail_core::accounts::autoconfig::{Discovery, Source};
+ use flectar_mail_core::models::{
+     AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
+ };
 @@ -83,28 +83,13 @@ pub(super) fn suggest(
          apply(app, email, &domain, Some(&discovery));
          return;
@@ -2308,8 +2317,20 @@ index 1699491..7ecf2d0 100644
  fn apply(
      app: &AppWindow,
      account_id: i32,
+diff --git a/flectar-mail-lite/src/lite.rs b/flectar-mail-lite/src/lite.rs
+index 9a65d59..86b4846 100644
+--- a/flectar-mail-lite/src/lite.rs
++++ b/flectar-mail-lite/src/lite.rs
+@@ -645,6 +645,7 @@ async fn apply_payload(core: &Core, bytes: &[u8]) -> Result<Vec<String>, String>
+                         smtp_port: config.smtp_port,
+                         smtp_password: synced.smtp_password.clone(),
+                         connection: config.settings.connection.clone(),
++                        proxy_password: synced.proxy_password.clone(),
+                     };
+                     match core.add_account_password(args).await {
+                         Ok(account) => {
 diff --git a/flectar-mail-lite/src/main.rs b/flectar-mail-lite/src/main.rs
-index b4e1602..8ac6d30 100644
+index b4e1602..9c1a33f 100644
 --- a/flectar-mail-lite/src/main.rs
 +++ b/flectar-mail-lite/src/main.rs
 @@ -2280,17 +2280,12 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
@@ -2401,6 +2422,14 @@ index b4e1602..8ac6d30 100644
                              bypass: String::new(),
                          },
                      )
+@@ -7827,6 +7845,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+                     proxy,
+                     ..MailConnectionSettings::new(incoming_security, smtp_security)
+                 },
++                proxy_password: proxy_password.clone(),
+             };
+             app.set_account_setup_in_progress(true);
+             let updates = ui_task_tx_for_account.clone();
 diff --git a/flectar-mail-lite/src/network.rs b/flectar-mail-lite/src/network.rs
 index 7ff5453..2375908 100644
 --- a/flectar-mail-lite/src/network.rs
