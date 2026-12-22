@@ -1,8 +1,8 @@
 diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs b/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs
-index 3f83412..2312619 100644
+index 3f83412..0a34419 100644
 --- a/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs
 +++ b/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs
-@@ -576,9 +576,38 @@ pub(crate) fn receive_only_error(config: &AccountConfig) -> CoreError {
+@@ -576,9 +576,36 @@ pub(crate) fn receive_only_error(config: &AccountConfig) -> CoreError {
  
  /// The account `args` describe, a new one or account `id` being edited,
  /// whose connections go through its own proxy.
@@ -32,9 +32,7 @@ index 3f83412..2312619 100644
  fn password_account_config(args: &AddPasswordAccountArgs, id: i64) -> AccountConfig {
      AccountConfig {
 -        id,
-+        id: if id == 0
-+            && args.connection.proxy != crate::net::proxy::AccountProxy::App
-+        {
++        id: if args.connection.proxy != crate::net::proxy::AccountProxy::App {
 +            SETUP_ACCOUNT_ID
 +        } else {
 +            id
@@ -42,7 +40,7 @@ index 3f83412..2312619 100644
          email: args.email.clone(),
          display_name: None,
          name: None,
-@@ -791,6 +820,7 @@ mod username_fallback_tests {
+@@ -791,6 +818,7 @@ mod username_fallback_tests {
              smtp_host: "mail.example.com".into(),
              smtp_port: 465,
              smtp_password: None,
@@ -50,7 +48,7 @@ index 3f83412..2312619 100644
              connection: MailConnectionSettings::new(
                  ConnectionSecurity::Tls,
                  ConnectionSecurity::Tls,
-@@ -946,6 +976,7 @@ mod apple_sign_in_guidance_tests {
+@@ -946,6 +974,7 @@ mod apple_sign_in_guidance_tests {
              smtp_host: "smtp.mail.me.com".into(),
              smtp_port: 587,
              smtp_password: None,
@@ -58,17 +56,48 @@ index 3f83412..2312619 100644
              connection: MailConnectionSettings::new(
                  ConnectionSecurity::Tls,
                  ConnectionSecurity::Starttls,
-@@ -2891,6 +2922,21 @@ impl Core {
+@@ -2855,16 +2884,22 @@ impl Core {
+         let mut args = args.clone();
+         args.password = normalize_account_password(args.password);
+         let result = match args.mail_protocol {
+-            MailProtocol::Jmap => crate::jmap::client::connect_with(
+-                &args.email,
+-                &args.username,
+-                &args.password,
+-                &args.jmap_url,
+-                None,
+-            )
+-            .await
+-            .map(|_| ())
+-            .map_err(|error| error.to_client_json()),
++            MailProtocol::Jmap => {
++                register_setup_proxy(&args);
++                let result = crate::jmap::client::connect_as(
++                    password_account_config(&args, 0).proxy_owner(),
++                    &args.email,
++                    &args.username,
++                    &args.password,
++                    &args.jmap_url,
++                    None,
++                )
++                .await
++                .map(|_| ())
++                .map_err(|error| error.to_client_json());
++                clear_setup_proxy();
++                result
++            }
+             MailProtocol::Imap => self
+                 .check_imap_smtp(&mut args, 0)
+                 .await
+@@ -2891,6 +2926,19 @@ impl Core {
  
      /// Checks the servers of a new account, or of account `id` being edited.
      async fn check_imap_smtp(&self, args: &mut AddPasswordAccountArgs, id: i64) -> Result<()> {
-+        if id == 0 {
-+            register_setup_proxy(args);
-+        }
++        // New or edited, the check uses the form's proxy, not the
++        // account's previously registered one.
++        register_setup_proxy(args);
 +        let result = self.check_imap_smtp_inner(args, id).await;
-+        if id == 0 {
-+            clear_setup_proxy();
-+        }
++        clear_setup_proxy();
 +        result
 +    }
 +
@@ -80,7 +109,7 @@ index 3f83412..2312619 100644
          let owner = password_account_config(args, id).proxy_owner();
          let mut session = with_username_fallback(
              args,
-@@ -2925,13 +2971,26 @@ impl Core {
+@@ -2925,13 +2973,22 @@ impl Core {
          args: &mut AddPasswordAccountArgs,
          id: i64,
      ) -> Result<sync::pop3::Probe> {
@@ -88,9 +117,7 @@ index 3f83412..2312619 100644
 -            with_username_fallback(args, id, async |args: &AddPasswordAccountArgs, id: i64| {
 -                sync::pop3::probe(&password_account_config(args, id), &args.password).await
 -            })
-+        if id == 0 {
-+            register_setup_proxy(args);
-+        }
++        register_setup_proxy(args);
 +        let result = async {
 +            let probe = with_username_fallback(
 +                args,
@@ -106,14 +133,12 @@ index 3f83412..2312619 100644
 +            Ok(probe)
 +        }
 +        .await;
-+        if id == 0 {
-+            clear_setup_proxy();
-+        }
++        clear_setup_proxy();
 +        result
      }
  
      pub async fn add_account_password(&self, args: AddPasswordAccountArgs) -> Result<Account> {
-@@ -2956,6 +3015,7 @@ impl Core {
+@@ -2956,6 +3013,7 @@ impl Core {
                  .smtp_password
                  .map(normalize_account_password)
                  .filter(|password| !password.is_empty()),
@@ -121,11 +146,55 @@ index 3f83412..2312619 100644
              connection: args.connection,
          };
          if args.username.is_empty() {
+@@ -3114,8 +3172,11 @@ impl Core {
+         // The checks wait as long as the account's server timeout says (#252).
+         let server_timeout = args.connection.server_timeout();
+         let jmap_account_id = match args.mail_protocol {
+-            MailProtocol::Jmap => Some(
+-                net::timeouts::scope(
++            MailProtocol::Jmap => {
++                if checked_as == 0 {
++                    register_setup_proxy(&args);
++                }
++                let result = net::timeouts::scope(
+                     server_timeout,
+                     crate::jmap::client::connect_as(
+                         password_account_config(&args, checked_as).proxy_owner(),
+@@ -3126,9 +3187,12 @@ impl Core {
+                         None,
+                     ),
+                 )
+-                .await?
+-                .account_id,
+-            ),
++                .await;
++                if checked_as == 0 {
++                    clear_setup_proxy();
++                }
++                Some(result?.account_id)
++            }
+             MailProtocol::Imap => {
+                 net::timeouts::scope(server_timeout, self.check_imap_smtp(&mut args, checked_as))
+                     .await?;
 diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/models.rs b/flectar-mail-lite/crates/flectar-mail-core/src/models.rs
-index 3b4569a..02c9025 100644
+index 3b4569a..7b029f4 100644
 --- a/flectar-mail-lite/crates/flectar-mail-core/src/models.rs
 +++ b/flectar-mail-lite/crates/flectar-mail-core/src/models.rs
-@@ -2623,6 +2623,11 @@ pub struct AddPasswordAccountArgs {
+@@ -1309,9 +1309,11 @@ impl AccountConfig {
+     }
+ 
+     /// Whose proxy settings the account's connections follow: its own once
+-    /// it's saved, the app's while it's being set up.
++    /// it's saved, the app's while it's being set up. A negative id is the
++    /// stand-in a setup check registers the form's proxy under, so it
++    /// counts as its own too; only id 0 (nothing chosen yet) follows the app.
+     pub fn proxy_owner(&self) -> crate::net::proxy::Owner {
+-        if self.id > 0 {
++        if self.id != 0 {
+             crate::net::proxy::Owner::Account(self.id)
+         } else {
+             crate::net::proxy::Owner::App
+@@ -2623,6 +2625,11 @@ pub struct AddPasswordAccountArgs {
      /// one saved, and the account's password stands in.
      #[serde(default)]
      pub smtp_password: Option<String>,
@@ -2096,6 +2165,45 @@ index 4a71cb6..bd45115 100644
                      }
                      _ => 0,
                  },
+diff --git a/flectar-mail-lite/src/account_discovery.rs b/flectar-mail-lite/src/account_discovery.rs
+index ee4c58f..23b981d 100644
+--- a/flectar-mail-lite/src/account_discovery.rs
++++ b/flectar-mail-lite/src/account_discovery.rs
+@@ -83,28 +83,13 @@ pub(super) fn suggest(
+         apply(app, email, &domain, Some(&discovery));
+         return;
+     }
+-    // The servers of another address don't stay while this one is looked up.
++    // Network autoconfig lookup is off: it would query the domain's
++    // autoconfig servers and Mozilla's ISPDB direct, exposing the
++    // domain and this computer's address before any proxy is chosen.
++    // Local suggestions above (same-domain accounts, Gmail) still fill.
++    let _ = (domain, generation, runtime);
+     clear(app);
+-    notice.set_domain(domain.as_str().into());
+-    notice.set_state("looking".into());
+-    let window = app.as_weak();
+-    let address = email.trim().to_owned();
+-    runtime.spawn(async move {
+-        tokio::time::sleep(SETTLE).await;
+-        if GENERATION.load(Ordering::SeqCst) != generation {
+-            return;
+-        }
+-        let found = autoconfig::discover(&address).await;
+-        let _ = window.upgrade_in_event_loop(move |app| {
+-            if GENERATION.load(Ordering::SeqCst) != generation {
+-                return;
+-            }
+-            if let Some(discovery) = &found {
+-                FORM.with_borrow_mut(|form| form.found = Some((domain.clone(), discovery.clone())));
+-            }
+-            apply(&app, &address, &domain, found.as_ref());
+-        });
+-    });
++    notice.set_state("".into());
+ }
+ 
+ /// The form's protocol, when its servers can be suggested.
 diff --git a/flectar-mail-lite/src/main.rs b/flectar-mail-lite/src/main.rs
 index b4e1602..8c53693 100644
 --- a/flectar-mail-lite/src/main.rs
