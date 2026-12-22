@@ -2309,10 +2309,34 @@ index 1699491..7ecf2d0 100644
      app: &AppWindow,
      account_id: i32,
 diff --git a/flectar-mail-lite/src/main.rs b/flectar-mail-lite/src/main.rs
-index b4e1602..8c53693 100644
+index b4e1602..8ac6d30 100644
 --- a/flectar-mail-lite/src/main.rs
 +++ b/flectar-mail-lite/src/main.rs
-@@ -7772,26 +7772,49 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+@@ -2280,17 +2280,12 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
+         &platform.paths.cache_dir,
+         platform.spelling.clone(),
+     );
+-    let profile_avatar_loader = if benchmark_disable_background {
+-        None
+-    } else {
+-        match ProfileAvatarLoader::new(&platform.paths.cache_dir) {
+-            Ok(loader) => Some(loader),
+-            Err(error) => {
+-                eprintln!("account avatars unavailable: {error}");
+-                None
+-            }
+-        }
+-    };
++    // Account avatars are not fetched: the loader would download the
++    // provider's avatar image direct through the app's proxy as soon as
++    // the account list shows, without being asked and regardless of the
++    // remote-images switch. Accounts show their initials instead.
++    let _ = benchmark_disable_background;
++    let profile_avatar_loader: Option<ProfileAvatarLoader> = None;
+     let warm_start_cache = WarmStartCacheWriter::spawn(&runtime, platform.paths.warm_start_file());
+     let mut initial_state = InboxState::empty(
+         None,
+@@ -7772,26 +7767,49 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>>
                  1 => flectar_mail_core::net::proxy::AccountProxy::Direct,
                  2 => {
                      let host = app.get_account_proxy_host().trim().to_owned();
