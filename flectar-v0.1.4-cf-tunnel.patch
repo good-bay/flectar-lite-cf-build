@@ -1,3 +1,142 @@
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs b/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs
+index 3f83412..2312619 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/lib.rs
+@@ -576,9 +576,38 @@ pub(crate) fn receive_only_error(config: &AccountConfig) -> CoreError {
+ 
+ /// The account `args` describe, a new one or account `id` being edited,
+ /// whose connections go through its own proxy.
++/// A new account has no id yet, so its setup check runs as this
++/// stand-in account, with the proxy the form chose registered for it.
++/// Without this the check followed the app's proxy and a new account
++/// with its own proxy (such as a CF tunnel) was tested direct.
++const SETUP_ACCOUNT_ID: i64 = -1;
++
++fn register_setup_proxy(args: &AddPasswordAccountArgs) {
++    use crate::net::proxy::{AccountOverride, AccountProxy, Manual};
++    let choice = match &args.connection.proxy {
++        AccountProxy::App => None,
++        AccountProxy::Direct => Some(AccountOverride::Direct),
++        AccountProxy::Own(manual) => Some(AccountOverride::Own(Manual::new(
++            manual,
++            args.proxy_password.clone(),
++        ))),
++    };
++    crate::net::proxy::set_account(SETUP_ACCOUNT_ID, choice);
++}
++
++fn clear_setup_proxy() {
++    crate::net::proxy::set_account(SETUP_ACCOUNT_ID, None);
++}
++
+ fn password_account_config(args: &AddPasswordAccountArgs, id: i64) -> AccountConfig {
+     AccountConfig {
+-        id,
++        id: if id == 0
++            && args.connection.proxy != crate::net::proxy::AccountProxy::App
++        {
++            SETUP_ACCOUNT_ID
++        } else {
++            id
++        },
+         email: args.email.clone(),
+         display_name: None,
+         name: None,
+@@ -791,6 +820,7 @@ mod username_fallback_tests {
+             smtp_host: "mail.example.com".into(),
+             smtp_port: 465,
+             smtp_password: None,
++            proxy_password: None,
+             connection: MailConnectionSettings::new(
+                 ConnectionSecurity::Tls,
+                 ConnectionSecurity::Tls,
+@@ -946,6 +976,7 @@ mod apple_sign_in_guidance_tests {
+             smtp_host: "smtp.mail.me.com".into(),
+             smtp_port: 587,
+             smtp_password: None,
++            proxy_password: None,
+             connection: MailConnectionSettings::new(
+                 ConnectionSecurity::Tls,
+                 ConnectionSecurity::Starttls,
+@@ -2891,6 +2922,21 @@ impl Core {
+ 
+     /// Checks the servers of a new account, or of account `id` being edited.
+     async fn check_imap_smtp(&self, args: &mut AddPasswordAccountArgs, id: i64) -> Result<()> {
++        if id == 0 {
++            register_setup_proxy(args);
++        }
++        let result = self.check_imap_smtp_inner(args, id).await;
++        if id == 0 {
++            clear_setup_proxy();
++        }
++        result
++    }
++
++    async fn check_imap_smtp_inner(
++        &self,
++        args: &mut AddPasswordAccountArgs,
++        id: i64,
++    ) -> Result<()> {
+         let owner = password_account_config(args, id).proxy_owner();
+         let mut session = with_username_fallback(
+             args,
+@@ -2925,13 +2971,26 @@ impl Core {
+         args: &mut AddPasswordAccountArgs,
+         id: i64,
+     ) -> Result<sync::pop3::Probe> {
+-        let probe =
+-            with_username_fallback(args, id, async |args: &AddPasswordAccountArgs, id: i64| {
+-                sync::pop3::probe(&password_account_config(args, id), &args.password).await
+-            })
++        if id == 0 {
++            register_setup_proxy(args);
++        }
++        let result = async {
++            let probe = with_username_fallback(
++                args,
++                id,
++                async |args: &AddPasswordAccountArgs, id: i64| {
++                    sync::pop3::probe(&password_account_config(args, id), &args.password).await
++                },
++            )
+             .await?;
+-        check_smtp(args, id).await?;
+-        Ok(probe)
++            check_smtp(args, id).await?;
++            Ok(probe)
++        }
++        .await;
++        if id == 0 {
++            clear_setup_proxy();
++        }
++        result
+     }
+ 
+     pub async fn add_account_password(&self, args: AddPasswordAccountArgs) -> Result<Account> {
+@@ -2956,6 +3015,7 @@ impl Core {
+                 .smtp_password
+                 .map(normalize_account_password)
+                 .filter(|password| !password.is_empty()),
++            proxy_password: args.proxy_password.clone(),
+             connection: args.connection,
+         };
+         if args.username.is_empty() {
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/models.rs b/flectar-mail-lite/crates/flectar-mail-core/src/models.rs
+index 3b4569a..02c9025 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/src/models.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/src/models.rs
+@@ -2623,6 +2623,11 @@ pub struct AddPasswordAccountArgs {
+     /// one saved, and the account's password stands in.
+     #[serde(default)]
+     pub smtp_password: Option<String>,
++    /// The account's own proxy password (a CF tunnel's token), typed in
++    /// the setup form. Without it the setup check can't use the proxy
++    /// the form chose for a new account.
++    #[serde(default)]
++    pub proxy_password: Option<String>,
+     pub connection: MailConnectionSettings,
+ }
+ 
 diff --git a/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/cf_tunnel.rs b/flectar-mail-lite/crates/flectar-mail-core/src/net/proxy/cf_tunnel.rs
 new file mode 100644
 index 0000000..2d414a9
@@ -1784,6 +1923,142 @@ index 4125df5..8ec2b9f 100644
 +    );
 +    reset();
 +}
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/dovecot_e2e.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/dovecot_e2e.rs
+index ad89ade..c792946 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/dovecot_e2e.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/dovecot_e2e.rs
+@@ -201,6 +201,7 @@ async fn full_sync_triage_and_search() {
+     let account = core
+         .add_account_password(AddPasswordAccountArgs {
+             smtp_password: None,
++            proxy_password: None,
+             connection: flectar_mail_core::models::MailConnectionSettings::new(
+                 flectar_mail_core::models::ConnectionSecurity::Tls,
+                 flectar_mail_core::models::ConnectionSecurity::Starttls,
+@@ -650,6 +651,7 @@ async fn a_folder_deleted_on_the_server_goes_away_and_the_account_stays_online()
+     let account = core
+         .add_account_password(AddPasswordAccountArgs {
+             smtp_password: None,
++            proxy_password: None,
+             connection: MailConnectionSettings::new(
+                 ConnectionSecurity::Tls,
+                 ConnectionSecurity::Starttls,
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/first_sync.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/first_sync.rs
+index 928c178..6413da6 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/first_sync.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/first_sync.rs
+@@ -74,6 +74,7 @@ async fn first_sync_drains_bodies_fast_and_updates_live() {
+     let started = Instant::now();
+     core.add_account_password(AddPasswordAccountArgs {
+         smtp_password: None,
++        proxy_password: None,
+         connection: flectar_mail_core::models::MailConnectionSettings::new(
+             flectar_mail_core::models::ConnectionSecurity::Tls,
+             flectar_mail_core::models::ConnectionSecurity::Starttls,
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/mail_connections.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/mail_connections.rs
+index 19d8b6a..70c2358 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/mail_connections.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/mail_connections.rs
+@@ -1545,6 +1545,7 @@ async fn smtp_sent_policy(provider: Provider, policy: SentCopyPolicy, expected_a
+             smtp_host: "127.0.0.1".into(),
+             smtp_port,
+             smtp_password: None,
++            proxy_password: None,
+             connection: settings(ConnectionSecurity::Tls),
+         })
+         .await
+@@ -1827,6 +1828,7 @@ async fn smtp_failure_prevents_saving_account() {
+             smtp_host: "127.0.0.1".into(),
+             smtp_port,
+             smtp_password: None,
++            proxy_password: None,
+             connection: settings(ConnectionSecurity::Starttls),
+         })
+         .await
+@@ -1940,6 +1942,7 @@ async fn account_setup_tries_the_part_before_the_at_as_username() {
+         smtp_host: "127.0.0.1".into(),
+         smtp_port,
+         smtp_password: None,
++        proxy_password: None,
+         connection: settings(ConnectionSecurity::Tls),
+     })
+     .await
+@@ -2020,6 +2023,7 @@ async fn imap_mailbox_failure_prevents_saving_account() {
+             smtp_host: "127.0.0.1".into(),
+             smtp_port: 1,
+             smtp_password: None,
++            proxy_password: None,
+             connection: settings(ConnectionSecurity::Tls),
+         })
+         .await
+@@ -2110,6 +2114,7 @@ async fn another_gmail_spelling_does_not_edit_a_password_account() {
+             smtp_host: "smtp.gmail.com".into(),
+             smtp_port: 465,
+             smtp_password: None,
++            proxy_password: None,
+             connection: settings(ConnectionSecurity::Tls),
+         })
+         .await
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_accounts.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_accounts.rs
+index 49e98df..9ff1baf 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_accounts.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_accounts.rs
+@@ -163,6 +163,7 @@ fn pop3_args(pop3_port: u16, smtp_port: u16) -> AddPasswordAccountArgs {
+         smtp_host: "127.0.0.1".into(),
+         smtp_port,
+         smtp_password: None,
++        proxy_password: None,
+         connection: MailConnectionSettings::new(ConnectionSecurity::None, ConnectionSecurity::None),
+     }
+ }
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_dovecot.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_dovecot.rs
+index e1fd0b2..23507b1 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_dovecot.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/pop3_dovecot.rs
+@@ -170,6 +170,7 @@ async fn account_against_dovecot() {
+             smtp_host: "127.0.0.1".into(),
+             smtp_port: 10587,
+             smtp_password: None,
++            proxy_password: None,
+             connection: MailConnectionSettings::new(
+                 ConnectionSecurity::Tls,
+                 ConnectionSecurity::Starttls,
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/send_e2e.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/send_e2e.rs
+index 2c29728..2c22f72 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/send_e2e.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/send_e2e.rs
+@@ -90,6 +90,7 @@ async fn reply_send_reaches_smtp_and_sent_folder() {
+     let core = Core::start(Paths::for_tests(tmp.path())).await.unwrap();
+     core.add_account_password(AddPasswordAccountArgs {
+         smtp_password: None,
++        proxy_password: None,
+         connection: flectar_mail_core::models::MailConnectionSettings::new(
+             flectar_mail_core::models::ConnectionSecurity::Tls,
+             flectar_mail_core::models::ConnectionSecurity::Starttls,
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/server_only_e2e.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/server_only_e2e.rs
+index 3c62d8f..b8c087e 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/server_only_e2e.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/server_only_e2e.rs
+@@ -116,6 +116,7 @@ async fn older_unread_mail_is_counted_as_only_on_the_server() {
+     let account_id = core
+         .add_account_password(AddPasswordAccountArgs {
+             smtp_password: None,
++            proxy_password: None,
+             connection: MailConnectionSettings::new(
+                 ConnectionSecurity::Tls,
+                 ConnectionSecurity::Starttls,
+diff --git a/flectar-mail-lite/crates/flectar-mail-core/tests/transfer_e2e.rs b/flectar-mail-lite/crates/flectar-mail-core/tests/transfer_e2e.rs
+index 414c4fd..7d31e46 100644
+--- a/flectar-mail-lite/crates/flectar-mail-core/tests/transfer_e2e.rs
++++ b/flectar-mail-lite/crates/flectar-mail-core/tests/transfer_e2e.rs
+@@ -80,6 +80,7 @@ where
+ async fn add(core: &Core, user: &str) -> i64 {
+     core.add_account_password(AddPasswordAccountArgs {
+         smtp_password: None,
++        proxy_password: None,
+         connection: MailConnectionSettings::new(
+             ConnectionSecurity::Tls,
+             ConnectionSecurity::Starttls,
 diff --git a/flectar-mail-lite/src/account_controller.rs b/flectar-mail-lite/src/account_controller.rs
 index 4a71cb6..bd45115 100644
 --- a/flectar-mail-lite/src/account_controller.rs
@@ -2141,7 +2416,7 @@ index 1e3a465..3108bfa 100644
                  Network.save-account(root.proxy-password);
                  root.proxy-password = "";
 diff --git a/flectar-mail-lite/ui/network.slint b/flectar-mail-lite/ui/network.slint
-index 36fe953..1b57601 100644
+index 36fe953..670402e 100644
 --- a/flectar-mail-lite/ui/network.slint
 +++ b/flectar-mail-lite/ui/network.slint
 @@ -23,7 +23,7 @@ export global Network {
@@ -2149,7 +2424,7 @@ index 36fe953..1b57601 100644
      // 0 the system's settings, 1 no proxy, 2 a proxy typed in.
      in-out property <int> mode-index;
 -    // 0 SOCKS5, 1 HTTP.
-+    // 0 SOCKS5, 1 HTTP. (An account's own proxy also has 2, the CF tunnel.)
++    // 0 SOCKS5, 1 HTTP, 2 CF tunnel.
      in-out property <int> kind-index;
      in-out property <string> host;
      in-out property <string> port;
@@ -2166,7 +2441,7 @@ index 36fe953..1b57601 100644
  // Exported for the account card's own proxy section (ui/lite.slint).
  export component ProxyFields inherits VerticalLayout {
      in property <bool> compact;
-+    // An account's own proxy may also be a CF tunnel; the app's may not.
++    // Whether the CF tunnel kind is offered.
 +    in property <bool> allow-cf-tunnel: false;
      in property <color> body-text;
      in property <color> secondary-text;
@@ -2257,7 +2532,32 @@ index 36fe953..1b57601 100644
              : failure == "unreachable" ? @tr("The proxy can't be reached. Check its server and port.")
              : failure == "timeout" ? @tr("The proxy didn't answer in time.")
              : failure == "credentials-needed" ? @tr("The proxy asks for a user name and password.")
-@@ -403,6 +411,7 @@ export component NetworkPage inherits VerticalLayout {
+@@ -293,6 +301,7 @@ export component NetworkPage inherits VerticalLayout {
+             }
+             if Network.mode-index == 2 : ProxyFields {
+                 compact: root.compact;
++                allow-cf-tunnel: true;
+                 body-text: root.body-text;
+                 secondary-text: root.secondary-text;
+                 faint-text: root.faint-text;
+@@ -305,14 +314,14 @@ export component NetworkPage inherits VerticalLayout {
+                 edited => { root.changed = true; }
+                 remove-password => { Network.remove-password(); }
+             }
+-            if Network.mode-index == 2 : Field {
++            if Network.mode-index == 2 && Network.kind-index != 2 : Field {
+                 label: @tr("Don't use the proxy for");
+                 placeholder: "intranet.example.com, 10.0.0.0/8";
+                 label-color: root.secondary-text;
+                 text <=> Network.bypass;
+                 edited => { root.changed = true; }
+             }
+-            if Network.mode-index == 2 : Text {
++            if Network.mode-index == 2 && Network.kind-index != 2 : Text {
+                 text: @tr("Separate names and addresses with commas. A name covers its subdomains. Servers on this computer never use the proxy.");
+                 color: root.faint-text;
+                 font-size: TypeScale.caption;
+@@ -403,6 +412,7 @@ export component NetworkPage inherits VerticalLayout {
                  }
                  if Network.editing-account == account.id : ProxyFields {
                      compact: root.compact;
@@ -2265,7 +2565,7 @@ index 36fe953..1b57601 100644
                      body-text: root.body-text;
                      secondary-text: root.secondary-text;
                      faint-text: root.faint-text;
-@@ -423,7 +432,8 @@ export component NetworkPage inherits VerticalLayout {
+@@ -423,7 +433,8 @@ export component NetworkPage inherits VerticalLayout {
                          primary: true;
                          text: @tr("Save");
                          enabled: Network.account-state != "saving" && Network.account-state != "checking"
